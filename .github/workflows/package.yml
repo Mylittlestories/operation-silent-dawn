@@ -1,0 +1,37 @@
+name: Package game
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Sanity check (game script parses)
+        run: node --check js/cnc-campaign.js
+
+      - name: Build downloadable game zip
+        run: |
+          zip -qr operation-silent-dawn.zip . -x '.git/*' -x '.github/*'
+          ls -la operation-silent-dawn.zip
+
+      - name: Upload artifact (visible under Actions)
+        uses: actions/upload-artifact@v4
+        with:
+          name: operation-silent-dawn
+          path: operation-silent-dawn.zip
+
+      - name: Attach zip to release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: operation-silent-dawn.zip

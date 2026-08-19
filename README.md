@@ -2,22 +2,19 @@
 
 **A browser-native C&C fan expansion by DRVsoft (2026), built on Aditya Ravi Shankar's open-source HTML5 engine.**
 
+[**▶ PLAY NOW in your browser**](https://mylittlestories.github.io/operation-silent-dawn/) · [**⬇ Download**](https://github.com/Mylittlestories/operation-silent-dawn/releases/latest) (unzip, double-click `index.html` — **no server needed**) · ![build](https://github.com/Mylittlestories/operation-silent-dawn/actions/workflows/package.yml/badge.svg)
+
 Two full campaigns (20 missions each), skirmish against a base-building AI, superweapons, air strikes, naval gunboats, weather, cutscenes and an original synthesized soundtrack — all in one dependency-free static folder that runs in any modern browser.
 
 ![Gameplay](docs/screenshots/gameplay.gif)
 
 ## Play it
 
-Any static file server works — no build step, no dependencies:
+Three ways, zero dependencies:
 
-```bash
-git clone https://github.com/YOURNAME/operation-silent-dawn.git
-cd operation-silent-dawn
-python3 -m http.server 8000
-# open http://localhost:8000
-```
-
-Or enable **GitHub Pages** (Settings → Pages → deploy from `main`, root) and play it straight from your repo URL.
+1. **Online:** https://mylittlestories.github.io/operation-silent-dawn/
+2. **Download & double-click:** grab the zip from [Releases](https://github.com/Mylittlestories/operation-silent-dawn/releases/latest) (or the artifact on any [Actions run](https://github.com/Mylittlestories/operation-silent-dawn/actions)), unzip, open `index.html`. Team sprite variants are precomputed, so it runs straight from disk — no server, no build step.
+3. **Clone & serve** (for development): `python3 -m http.server 8000`
 
 ## Screenshots
 
