@@ -1457,6 +1457,7 @@ $(function() {
     	    fog.init();
     	    game.titleImage = sidebar.preloadImage('htitle.jpeg');
     	    game.theaterMap = sidebar.preloadImage('campaign/sarpedon-map.png');
+    	    game.logoImage = sidebar.preloadImage('logo-icon.png');
     	    try {
     	        game.progress.gdi = Math.min(19, parseInt(localStorage.getItem('cncUnlocked_gdi')||localStorage.getItem('cncCampaignUnlocked')||'0',10)||0);
     	        game.progress.nod = Math.min(19, parseInt(localStorage.getItem('cncUnlocked_nod')||'0',10)||0);
@@ -1704,15 +1705,18 @@ $(function() {
     	            context.fillStyle = 'rgba(0,0,0,0.45)';
     	            context.fillRect(0,0,W,H);
     	        }
+    	        if (game.logoImage && game.logoImage.width){
+    	            context.drawImage(game.logoImage, W/2-28, 6, 56, 56);
+    	        }
     	        context.fillStyle = '#e8c060';
     	        context.font = '38px "Command and Conquer"';
-    	        context.fillText('COMMAND & CONQUER', W/2, 80);
+    	        context.fillText('COMMAND & CONQUER', W/2, 92);
     	        context.fillStyle = '#9db387';
     	        context.font = '19px "Command and Conquer"';
-    	        context.fillText('OPERATION  SILENT  DAWN', W/2, 116);
+    	        context.fillText('OPERATION  SILENT  DAWN', W/2, 126);
     	        context.fillStyle = '#999';
     	        context.font = '12px Arial';
-    	        context.fillText('Two campaigns  -  ten missions  -  Sarpedon Peninsula', W/2, 140);
+    	        context.fillText('Two campaigns  -  forty missions  -  skirmish  -  Sarpedon Peninsula', W/2, 148);
     	        
     	        game.menuRects = [];
     	        var factions = ['gdi','nod'];
