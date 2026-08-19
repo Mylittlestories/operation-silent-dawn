@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.png" alt="Operation Silent Dawn" width="880">
+</p>
+
 # Command & Conquer — Operation Silent Dawn
 
 **A browser-native C&C fan expansion by DRVsoft (2026), built on Aditya Ravi Shankar's open-source HTML5 engine.**
