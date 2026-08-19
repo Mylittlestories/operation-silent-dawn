@@ -1,32 +1,79 @@
-Command &amp; Conquer - HTML5
-=============================
+# Command & Conquer — Operation Silent Dawn
 
-## About
+**A browser-native C&C fan expansion by DRVsoft (2026), built on Aditya Ravi Shankar's open-source HTML5 engine.**
 
-This is a recreation of the original Command and Conquer, Real Time Strategy game entirely in HTML5 and Javascript.
+Two full campaigns (20 missions each), skirmish against a base-building AI, superweapons, air strikes, naval gunboats, weather, cutscenes and an original synthesized soundtrack — all in one dependency-free static folder that runs in any modern browser.
 
-This project is only intended as a technical proof of concept to demonstrate the basic working elements of an RTS game in HTML5. No commercial use is intended. All images and sounds used are from C&C - Tiberian Dawn and are property of the original game creators.
+![Gameplay](docs/screenshots/gameplay.gif)
 
-This game works best on Google Chrome or Mozilla Firefox. The images can take a little while to load so please be patient.
+## Play it
 
-## Notes & Demo URL
+Any static file server works — no build step, no dependencies:
 
-You can find a working demo of this project on http://www.adityaravishankar.com/projects/games/command-and-conquer-demo/
+```bash
+git clone https://github.com/YOURNAME/operation-silent-dawn.git
+cd operation-silent-dawn
+python3 -m http.server 8000
+# open http://localhost:8000
+```
 
-Details and notes about the development of the project are available on my website at http://www.adityaravishankar.com/2011/11/command-and-conquer-programming-an-rts-game-in-html5-and-javascript/
+Or enable **GitHub Pages** (Settings → Pages → deploy from `main`, root) and play it straight from your repo URL.
 
-NOTE: The source code shared here is from the earlier demo version of the project. This version is no longer being developed and the code is being shared so others can learn from it.
+## Screenshots
 
-## Newer Version & Updates
+| Main menu | Theater map briefing |
+|---|---|
+| ![Menu](docs/screenshots/menu.png) | ![Theater map](docs/screenshots/theater-map.png) |
 
-A more recent version of the project is available here. http://www.adityaravishankar.com/projects/games/command-and-conquer/
+| Storm assault (Act II) | Night operations |
+|---|---|
+| ![Rain battle](docs/screenshots/battle-rain.png) | ![Night ops](docs/screenshots/night-ops.png) |
 
-This version is a complete rewrite of the earlier demo shared on github.
+## Features
 
-The new version has more levels from the original game, more units, explosions, effects and background music. Multiplayer support is also being tested using Node.js & nowjs. 
+**Campaigns & modes**
+- **GDI campaign — 20 missions**: from the Silent Dawn beach landing through warlord Vasska's rise and the return of the Black Hand
+- **Nod campaign — 20 missions**: the Brotherhood's conquest of the Sarpedon Peninsula and the Long War against GDI's counter-offensive
+- **Skirmish**: 6 maps, either faction, 3 difficulties, versus an AI commander that deploys, expands and rebuilds its own base
+- Animated intro/finale cutscenes, theater-map briefings with typewriter EVA transmissions, battle statistics, saved progress
 
-[Demo Video](http://www.youtube.com/watch?v=HTZCMxNtloQ)
+**Combat**
+- 20+ unit and structure types: infantry (minigunners, grenadiers, rocket soldiers), light/medium/mammoth tanks, flame tanks, buggies, Hum-Vees, APCs, harvesters, gun turrets, guard towers and the **Obelisk of Light**
+- **Superweapons**: GDI Ion Cannon and Nod Nuclear Strike, powered by your uplink — and the enemy fires back until you kill theirs
+- **Air support**: Orca / Apache two-ship strafing runs on call
+- **Navy**: gunboats patrol the coastal lanes and shell targets ashore
+- Unit **veterancy** (kills earn chevrons, damage and healing), a faction-aware wave AI, and per-mission tech trees
 
-This new version is NOT open source. It is still free to play. 
+**Presentation**
+- Crisp 1.5× pixel-scaled display with **fullscreen** (F)
+- **Radar minimap** with fog of war and click-to-scroll
+- Night, dusk and **storm** missions with animated rain and lightning
+- Tank tracks, scorch marks, battle smoke, muzzle flashes, hit flashes, drop shadows, screen shake, water shimmer
+- **Original synthesized soundtrack** (3 tracks, generated procedurally — `M` mutes) plus synthesized weapon SFX and announcer voice alerts
 
-News, updates, screenshots, videos and invites to beta releases are available on the [C&C HTML5 Facebook page](http://www.facebook.com/CommandConquerHtml5)
+## Controls
+
+| Action | Input |
+|---|---|
+| Select / move / attack | Click, drag-select, Shift+click adds |
+| Deploy MCV | Move it, then click it |
+| Build | Sidebar tab (right edge); left column = structures, right = units |
+| Superweapon / airstrike | Charge buttons, top-left of battlefield |
+| Scroll | Screen edge, arrow keys, or click the minimap |
+| Control groups | Ctrl + 0–9 |
+| Pause / music / fullscreen | P / M / F |
+
+## Tech notes
+
+- Pure JavaScript + Canvas 2D on jQuery 1.6 — one game file, no build system
+- Missions 8–20 of each campaign are produced by a **terrain-aware operation generator** (tiered bases, patrols, navies, weather) with hand-written briefings
+- All new art (new vehicle sprites, infantry, aircraft, gunboat, obelisk, tactical map) is **generated procedurally** by the scripts in `tools/`, derived from the original sprite sheets or drawn from scratch
+- Music and SFX are **synthesized from code** (`tools/gen_audio.py`) — no sampled audio was added
+
+## Credits & legal
+
+- Original HTML5 engine and demo: **[Aditya Ravi Shankar](https://www.adityaravishankar.com)** — [original repository](https://github.com/adityaravishankar/command-and-conquer)
+- Campaign expansion, new systems and generated assets: **DRVsoft, 2026**
+- Original Command & Conquer sprites and sounds are the property of **Electronic Arts / Westwood Studios**
+
+This is a **non-commercial fan project and technical demonstration**, published in the same spirit and with the same disclaimers as the original 2011 repository. No commercial use is intended or permitted. If you are a rights holder and want something changed or removed, open an issue.
