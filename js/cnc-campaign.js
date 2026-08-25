@@ -2,6 +2,132 @@
 $(function() {
     var canvas = $('#canvas')[0];
 	var context = canvas.getContext('2d');
+
+	// ================= ENGINE v2: HiDPI RENDER BUFFER =================
+	// All game drawing happens on a 2x offscreen "world" buffer in the classic
+	// 640x535 logical coordinate space, then gets scaled to the display
+	// canvas's device-pixel size. Pixel-art sprites stay crisp (nearest
+	// neighbour at 2x), canvas-drawn text becomes smooth on high-DPI screens,
+	// and fullscreen scales cleanly at any size.
+	var LOGIC_W = canvas.width, LOGIC_H = canvas.height;
+	var gameScale = 2;
+	var worldCanvas = document.createElement('canvas');
+	worldCanvas.width = LOGIC_W * gameScale;
+	worldCanvas.height = LOGIC_H * gameScale;
+	var displayCtx = context;
+	var worldCtx = worldCanvas.getContext('2d');
+	worldCtx.imageSmoothingEnabled = false;
+	context = worldCtx;   // every existing draw call now lands on the hi-res buffer
+
+	function fitDisplayCanvas(){
+		try {
+			var dpr = Math.min(window.devicePixelRatio || 1, 2);
+			var w = canvas.clientWidth || LOGIC_W;
+			var h = canvas.clientHeight || LOGIC_H;
+			var bw = Math.max(LOGIC_W, Math.round(w * dpr));
+			var bh = Math.max(LOGIC_H, Math.round(h * dpr));
+			if (canvas.width !== bw || canvas.height !== bh){ canvas.width = bw; canvas.height = bh; }
+			displayCtx.setTransform(1,0,0,1,0,0);
+			displayCtx.imageSmoothingEnabled = true;
+		} catch(e){}
+	}
+	function presentFrame(){
+		displayCtx.setTransform(1,0,0,1,0,0);
+		displayCtx.imageSmoothingEnabled = true;
+		displayCtx.clearRect(0,0,canvas.width,canvas.height);
+		displayCtx.drawImage(worldCanvas, 0, 0, canvas.width, canvas.height);
+	}
+	window.addEventListener('resize', fitDisplayCanvas);
+	if (document.addEventListener){ document.addEventListener('fullscreenchange', fitDisplayCanvas); }
+
+	// ================= ENGINE v3: DETERMINISM + SETTINGS =================
+	// Engine v3: localStorage fallback - some engines (private mode, file:// in
+// some sandboxes) refuse storage; keep progress/settings/replays working anyway.
+(function(){
+    try { var t = '__osd_probe__'; window.localStorage.setItem(t, '1'); window.localStorage.removeItem(t); }
+    catch(e){
+        var mem = {};
+        var shim = {
+            getItem: function(k){ return (k in mem) ? mem[k] : null; },
+            setItem: function(k, v){ mem[k] = String(v); },
+            removeItem: function(k){ delete mem[k]; },
+            clear: function(){ mem = {}; },
+            key: function(i){ return Object.keys(mem)[i] || null; },
+            get length(){ return Object.keys(mem).length; }
+        };
+        try { Object.defineProperty(window, 'localStorage', { value: shim, writable: true, configurable: true }); }
+        catch(e2){ /* storage simply unavailable; callers already guard with try/catch */ }
+    }
+})();
+// Seedable PRNG replaces Math.random so a battle is fully deterministic:
+	// same seed + same click stream = same battle. This is what makes replays
+	// work. rngState is the single source of truth; rngStateSeed() exposes it.
+	var rngState = ((Date.now() * 2654435761) ^ 0x9e3779b9) >>> 0;
+	var rng = function(){
+		rngState = (rngState + 0x6D2B79F5) | 0;
+		var t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+	Math.random = rng;
+	function localRngFrom(seed){
+		var s = seed >>> 0;
+		return function(){
+			s = (s + 0x6D2B79F5) | 0;
+			var t = Math.imul(s ^ (s >>> 15), 1 | s);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+	// stable per-mission seed (FNV-1a) so operation layouts are reproducible
+	function specSeed(id){
+		var h = 2166136261;
+		for (var i=0; i<id.length; i++){ h ^= id.charCodeAt(i); h = Math.imul(h, 16777619); }
+		return h >>> 0;
+	}
+
+	// presentation settings (persisted in localStorage)
+	var gameSettings = {scale:'auto', ambient:true, water:true, shadows:true, fx:'high', contrast:false};
+	(function(){
+		try {
+			var s = JSON.parse(localStorage.getItem('osdSettings') || 'null');
+			if (s && typeof s == 'object'){
+				for (var k in gameSettings){ if (s[k] !== undefined) gameSettings[k] = s[k]; }
+			}
+		} catch(e){}
+	})();
+	var fxMulOf = function(f){ return f=='low' ? 0.4 : f=='med' ? 0.7 : 1; };
+	var fxCap = function(base){ return Math.max(4, Math.round(base * (game.fxMul || 1))); };
+	function applySettings(){
+		game.fxMul = fxMulOf(gameSettings.fx);
+		var scale = gameSettings.scale=='1' ? 1 : gameSettings.scale=='2' ? 2 : Math.min(window.devicePixelRatio || 1, 2);
+		if (scale != gameScale){
+			gameScale = scale;
+			worldCanvas.width = LOGIC_W * gameScale;
+			worldCanvas.height = LOGIC_H * gameScale;
+			worldCtx.imageSmoothingEnabled = false;
+		}
+		game.shadowSprite = gameSettings.shadows ? game.shadowSpriteBase : null;
+		fitDisplayCanvas();
+	}
+	// procedural sidebar icon for the VTOL gunship (no sampled asset available)
+	function makeVtolIcon(){
+		var c = document.createElement('canvas');
+		c.width = 64; c.height = 48;
+		var g = c.getContext('2d');
+		g.fillStyle = '#1a2416'; g.fillRect(0,0,64,48);
+		g.strokeStyle = '#3d4a38'; g.strokeRect(1,1,62,46);
+		g.fillStyle = '#8a9a7a';
+		g.fillRect(22,18,20,12);            // fuselage
+		g.fillRect(14,22,36,5);             // rotor mast
+		g.fillStyle = '#c8d4b8';
+		g.fillRect(28,14,8,20);             // rotor blade
+		g.fillStyle = '#5a6a4a';
+		g.fillRect(18,34,10,4); g.fillRect(36,34,10,4); // skids
+		g.fillStyle = '#e8c060';
+		g.font = '9px Arial'; g.fillText('VTOL', 24, 44);
+		return c;
+	}
 	
 
 	var mouse = {
@@ -42,12 +168,13 @@ $(function() {
     		    }
 		    }
 
-    		// camera easing: pan speed ramps up instead of jumping
-    		if (panDirection != ""){
-    		    mouse.panRamp = Math.min(1, (mouse.panRamp||0) + 0.07);
-    		} else {
-    		    mouse.panRamp = 0;
-    		}
+			// camera easing: pan speed ramps up instead of jumping
+			// (ramp advances once per logic tick so pan speed is refresh-rate independent)
+			if (panDirection != "" && game.step){
+				mouse.panRamp = Math.min(1, (mouse.panRamp||0) + 0.07);
+			} else if (panDirection == ""){
+				mouse.panRamp = 0;
+			}
     		var panEase = 0.25 + 0.75*(mouse.panRamp||0);
     		game.viewportDeltaX = Math.round(game.viewportDeltaX * panEase);
     		game.viewportDeltaY = Math.round(game.viewportDeltaY * panEase);
@@ -75,15 +202,17 @@ $(function() {
     		        panDirection = "pan"+panDirection;
     		    }
     		}	
-    		mouse.panDirection = panDirection;    
-    		game.viewportX += game.viewportDeltaX;
-    	    game.viewportY += game.viewportDeltaY;
+			mouse.panDirection = panDirection;   	
+			if (game.step){
+			    game.viewportX += game.viewportDeltaX;
+			    game.viewportY += game.viewportDeltaY;
+			}
 			mouse.gameX = mouse.x + game.viewportX-game.viewportLeft;
 			mouse.gameY = mouse.y + game.viewportY-game.viewportTop;
 			
 			game.viewportAdjustX = game.viewportLeft - game.viewportX;
 			game.viewportAdjustY = game.viewportTop - game.viewportY;
-			if (game.shakeT > 0){
+			if (game.step && game.shakeT > 0){
 			    game.shakeT--;
 			    game.viewportAdjustX += (Math.random()-0.5)*game.shakeAmp;
 			    game.viewportAdjustY += (Math.random()-0.5)*game.shakeAmp;
@@ -91,14 +220,14 @@ $(function() {
 			
         },
 	    cursorLoop:0,
-	    drawCursor:function(){
-	        if (!this.insideCanvas){
-	            return;
-	        }
-	        this.cursorLoop ++;
-	        if(this.cursorLoop >= this.cursor.cursorSpeed * this.cursor.count){
-                this.cursorLoop = 0;
-            }
+    drawCursor:function(){
+        if (!this.insideCanvas){
+            return;
+        }
+        if (game.step) this.cursorLoop++;
+        if(this.cursorLoop >= this.cursor.cursorSpeed * this.cursor.count){
+            this.cursorLoop = 0;
+        }
             //alert(mouse.spriteImage)
             // If drag selecting, draw a white selection rectangle
     	    if(this.dragSelect){    
@@ -151,12 +280,11 @@ $(function() {
     	    return this.overObject;
 	    },
 	    draw:function(){
-	        this.cursor = this.cursors['default'];
-	        var selectedObject = this.checkOverObject();
-	        
-	        if(this.y < game.viewportTop || this.y>game.viewportTop + game.viewportHeight){
-	            // default cursor if too much to the top
-	        } else if (sidebar.deployMode){
+        this.cursor = this.cursors['default'];
+        var selectedObject = this.checkOverObject();
+        if(this.y < game.viewportTop || this.y>game.viewportTop + game.viewportHeight){
+            // default cursor if too much to the top
+        } else if (sidebar.deployMode){
         	    var buildingType = buildings.types[sidebar.deployBuilding]||turrets.types[sidebar.deployBuilding];
         	    var grid = $.extend([],buildingType.gridShape);
         	    grid.push(grid[grid.length-1]);
@@ -261,12 +389,16 @@ $(function() {
     	    
 	        
 	    },
-	    click: function(ev,rightClick){
-	        if (game.state != 'play'){
-	            // menu / briefing / debrief screens consume all clicks
-	            game.click(ev,rightClick);
-	            return;
-	        }
+    click: function(ev,rightClick){
+        // Engine v3: replay recorder — raw input stream (tick, button, x, y)
+        if (game.state == 'play' && !game.replay && game.recording && game.recording.length < 8000){
+            game.recording.push([game.tick, rightClick ? 2 : 1, Math.round(mouse.x*10)/10, Math.round(mouse.y*10)/10]);
+        }
+        if (game.state != 'play'){
+            // menu / briefing / debrief screens consume all clicks
+            game.click(ev,rightClick);
+            return;
+        }
 	        if(mouse.y <= game.viewportTop && mouse.y > game.viewportTop - 15){
                 // Tab Area Clicked    
                 if (mouse.x>=0 && mouse.x< 160){
@@ -295,7 +427,7 @@ $(function() {
 	    listenEvents: function(){
 	        $('#canvas').mousemove(function(ev) {
 	            var offset = $('#canvas').offset();
-	            var scale = canvas.offsetWidth ? canvas.width / canvas.offsetWidth : 1;
+	            var scale = canvas.offsetWidth ? LOGIC_W / canvas.offsetWidth : 1;
     			mouse.x = (ev.pageX - offset.left) * scale;
     			mouse.y = (ev.pageY - offset.top) * scale;  
     			
@@ -374,6 +506,82 @@ $(function() {
 	        $(document).keypress(function(ev) {
 	            game.keyPressed(ev);
 	        });
+	        // Engine v3: touch controls (tap = left click, drag = pan, circle = RMB)
+	        game.touchRmbRect = {x:396, y:442, w:56, h:56};
+	        var touchState = {down:false, startX:0, startY:0, panned:false, rmbDown:false};
+	        function touchPos(t){
+	            var p = t.touches[0] || t.changedTouches[0];
+	            if (!p){ return {x:-1, y:-1}; }
+	            var rect = canvas.getBoundingClientRect();
+	            var sx = rect.width ? LOGIC_W / rect.width : 1;
+	            var sy = rect.height ? LOGIC_H / rect.height : 1;
+	            return {x:(p.clientX - rect.left)*sx, y:(p.clientY - rect.top)*sy};
+	        }
+	        canvas.addEventListener('touchstart', function(ev){
+	            ev.preventDefault();
+	            game.touchOn = true;
+	            var p = touchPos(ev); if (p.x < 0){ return; }
+	            var r = game.touchRmbRect;
+	            if (p.x >= r.x && p.x <= r.x+r.w && p.y >= r.y && p.y <= r.y+r.h){
+	                touchState.rmbDown = true;
+	                return;
+	            }
+	            touchState.down = true; touchState.panned = false;
+	            touchState.startX = p.x; touchState.startY = p.y;
+	        }, {passive:false});
+	        canvas.addEventListener('touchmove', function(ev){
+	            if (!touchState.down){ return; }
+	            ev.preventDefault();
+	            var p = touchPos(ev); if (p.x < 0){ return; }
+	            if (!touchState.panned && (Math.abs(p.x-touchState.startX) > 12 || Math.abs(p.y-touchState.startY) > 12)){
+	                touchState.panned = true;
+	            }
+	            if (touchState.panned && game.state == 'play' && game.currentLevel){
+	                game.viewportX += (p.x - touchState.startX);
+	                game.viewportY += (p.y - touchState.startY);
+	                var mw = game.currentLevel.mapImage.width||744, mh = game.currentLevel.mapImage.height||744;
+	                var vw = game.viewportWidth||480, vh = game.viewportHeight||480;
+	                if (game.viewportX < 0){ game.viewportX = 0; }
+	                if (game.viewportY < 0){ game.viewportY = 0; }
+	                if (game.viewportX > mw - vw){ game.viewportX = mw - vw; }
+	                if (game.viewportY > mh - vh){ game.viewportY = mh - vh; }
+	                touchState.startX = p.x; touchState.startY = p.y;
+	            }
+	        }, {passive:false});
+	        canvas.addEventListener('touchend', function(ev){
+	            ev.preventDefault();
+	            var r = game.touchRmbRect;
+	            if (touchState.rmbDown){
+	                touchState.rmbDown = false;
+	                var p = touchPos(ev);
+	                if (p.x >= r.x && p.x <= r.x+r.w && p.y >= r.y && p.y <= r.y+r.h){
+	                    mouse.x = p.x; mouse.y = p.y;
+	                    mouse.gameX = p.x + game.viewportX - game.viewportLeft;
+	                    mouse.gameY = p.y + game.viewportY - game.viewportTop;
+	                    mouse.gridX = Math.floor(mouse.gameX / game.gridSize);
+	                    mouse.gridY = Math.floor(mouse.gameY / game.gridSize);
+	                    mouse.isOverFog = fog.isOver(mouse.gameX, mouse.gameY);
+	                    mouse.insideCanvas = true;
+	                    mouse.click({}, true);
+	                }
+	                return;
+	            }
+	            if (!touchState.down){ return; }
+	            var wasPan = touchState.panned;
+	            touchState.down = false;
+	            if (wasPan){ return; }
+	            var p = touchPos(ev);
+	            if (p.x < 0){ return; }
+	            mouse.x = p.x; mouse.y = p.y;
+	            mouse.gameX = p.x + game.viewportX - game.viewportLeft;
+	            mouse.gameY = p.y + game.viewportY - game.viewportTop;
+	            mouse.gridX = Math.floor(mouse.gameX / game.gridSize);
+	            mouse.gridY = Math.floor(mouse.gameY / game.gridSize);
+	            mouse.isOverFog = fog.isOver(mouse.gameX, mouse.gameY);
+	            mouse.insideCanvas = true;
+	            mouse.click({}, false);
+	            mouse.dragSelect = false;
+	        }, {passive:false});
 	        
 	    },
 	    loaded:false,
@@ -440,8 +648,8 @@ $(function() {
 	}; 
 	
 	var game = {
-	    screenWidth:canvas.width,
-	    screenHeight:canvas.height,
+	    screenWidth:LOGIC_W,
+	    screenHeight:LOGIC_H,
 	    viewportTop:35,
 	    viewportLeft:0,
 	    viewportX:0,
@@ -451,6 +659,16 @@ $(function() {
 	    gridSize:24,
 	    animationLoop:null,
 	    animationTimeout:50,
+    step:false,
+    rafId:null,
+    acc:0,
+    lastTs:0,
+    // Engine v3: tick clocks (deterministic periodics), replay + editor state
+    tick:0, aiClock:0, statusClock:0, tibClock:0, tibGrown:0,
+    wipe:null, replay:null, recording:null,
+    seed:0, skirmishSeed:0, scudMode:false,
+    editorFaction:'gdi', editorIndex:0, replayList:[],
+    touchOn:false, overlayEl:null,
 	    debugMode:false,
 	    speedAdjustmentFactor:0.2,
 	    setViewport:function(){
@@ -460,12 +678,14 @@ $(function() {
     	    context.rect(this.viewportLeft,this.viewportTop,this.viewportWidth-this.viewportLeft,this.viewportHeight);
     	    context.clip();
     	},
-    	drawMap:function(){
-  	    //context.drawImage(this.currentLevel.mapImage,0,0);
-  	        mouse.handlePanning();
-    	    context.drawImage(this.currentLevel.mapImage,
-    			this.viewportX,this.viewportY,this.viewportWidth,this.viewportHeight, 
-    			this.viewportLeft,this.viewportTop,this.viewportWidth,this.viewportHeight);
+    drawMap:function(){
+      //context.drawImage(this.currentLevel.mapImage,0,0);
+          mouse.handlePanning();
+          context.drawImage(this.currentLevel.mapImage,
+          this.viewportX,this.viewportY,this.viewportWidth,this.viewportHeight, 
+          this.viewportLeft,this.viewportTop,this.viewportWidth,this.viewportHeight);
+          // Engine v2: animated water surface over water cells
+          if (gameSettings.water){ game.drawWater(); }
     	    
     	    
     	    // Create an obstruction grid from the level 
@@ -589,6 +809,31 @@ $(function() {
     	        if (ev.preventDefault){ ev.preventDefault(); }
     	        return;
     	    }
+    	    // Engine v3: tactical hotkeys (A select all / T halt / X sell / ESC clear)
+    	    if (game.state == 'play'){
+    	        if (keyCode == 65 || keyCode == 97){
+    	            game.clearSelection();
+    	            for (var iu=0; iu<game.units.length; iu++){
+    	                var uu = game.units[iu];
+    	                if (uu.team == game.currentLevel.team && !uu.isShip && !uu.isMine){ game.selectItem(uu, true); }
+    	            }
+    	            return;
+    	        }
+    	        if (keyCode == 84 || keyCode == 116){
+    	            for (var tu=0; tu<game.selectedUnits.length; tu++){
+    	                if (game.selectedUnits[tu].status != 'destroy'){ game.selectedUnits[tu].orders = {type:'guard'}; }
+    	            }
+    	            return;
+    	        }
+    	        if (keyCode == 88 || keyCode == 120){
+    	            sidebar.sellMode = !sidebar.sellMode;
+    	            return;
+    	        }
+    	    }
+    	    if (keyCode == 27){
+    	        if (game.state == 'play'){ game.clearSelection(); }
+    	        return;
+    	    }
     	    //keys from 0 to 9 pressed
     	    if (keyCode >= 48 && keyCode <= 57) {
     	        var keyNumber = (keyCode-48)
@@ -684,25 +929,28 @@ $(function() {
             bullet.range = bullet.range - 0.5;
             //alert(bullet.x +' '+bullet.y)
             this.bullets.push(bullet);
-            setTimeout(function() {bullet.source.bulletFiring = false;},bullet.source.reloadTime);
+            // Engine v3: tick-based reload countdown (deterministic for replays)
+            bullet.source.bulletFiring = true;
+            bullet.source.reloadTicks = Math.max(2, Math.round((bullet.source.reloadTime||2000)/50));
     	},
     	drawBullets:function(){
     	    
     	    for (var j = this.bullets.length - 1; j >= 0; j--){
     	        var bullet = this.bullets[j];
     	           
-    	        bullet.speed=5;
-                bullet.range = bullet.range - 0.1*bullet.speed;
-                bullet.x = bullet.x - 0.1*bullet.speed*Math.sin(bullet.angle);
-                bullet.y = bullet.y - 0.1*bullet.speed*Math.cos(bullet.angle);
-                
-                
+        if (game.step){
+            bullet.speed=5;
+            bullet.range = bullet.range - 0.1*bullet.speed;
+            bullet.x = bullet.x - 0.1*bullet.speed*Math.sin(bullet.angle);
+            bullet.y = bullet.y - 0.1*bullet.speed*Math.cos(bullet.angle);
+        }
+
                 var x = (bullet.x*game.gridSize);
-    	        var y = (bullet.y*game.gridSize);
+        var y = (bullet.y*game.gridSize);
                 //alert(x + ' ' + y)
-                
-    	        if(!bullet.dead){
-    	            var overObject;
+
+        if(game.step && !bullet.dead){
+            var overObject;
         	        for (var i = game.units.length - 1; i >= 0; i--){
             	        if(game.units[i].underPoint && game.units[i].underPoint(x,y) && game.units[i].team != bullet.source.team){
                             overObject = game.units[i];
@@ -751,9 +999,10 @@ $(function() {
                         game.explosions.push({x:bullet.x,y:bullet.y,age:0,
                             big:(bullet.damage||10) >= 14});
                     }
-
-    	            // tracer shell with a short tail
-    	            var tx = x+game.viewportAdjustX, ty = y+game.viewportAdjustY;
+        }
+        if (!bullet.dead){
+        // tracer shell with a short tail (drawn every frame; physics only ticks)
+   	        var tx = x+game.viewportAdjustX, ty = y+game.viewportAdjustY;
     	            context.fillStyle = 'rgba(255,160,40,0.55)';
                     context.fillRect(tx + 2.4*Math.sin(bullet.angle), ty + 2.4*Math.cos(bullet.angle), 2, 2);
     	            context.fillStyle = '#ffe9a0';
@@ -769,11 +1018,13 @@ $(function() {
     	    };
     	    
     	    // rising battle smoke (damaged structures)
-    	    for (var j = this.smoke.length - 1; j >= 0; j--){
-    	        var sm = this.smoke[j];
-    	        sm.age++; sm.y -= 0.035; sm.x += sm.drift;
-    	        if (sm.age > 26){ this.smoke.splice(j,1); continue; }
-    	        var st = sm.age/26;
+        for (var j = this.smoke.length - 1; j >= 0; j--){
+            var sm = this.smoke[j];
+            if (game.step){
+                sm.age++; sm.y -= 0.035; sm.x += sm.drift;
+                if (sm.age > 26){ this.smoke.splice(j,1); continue; }
+            }
+            var st = sm.age/26;
     	        context.beginPath();
     	        if (sm.fire && sm.age < 7){
     	            context.fillStyle = 'rgba(255,'+(150-Math.floor(st*120))+',40,'+(0.55*(1-st))+')';
@@ -785,24 +1036,28 @@ $(function() {
     	            2+st*5, 0, 2*Math.PI);
     	        context.fill();
     	    };
-    	    // impact explosions
-    	    for (var j = this.explosions.length - 1; j >= 0; j--){
-    	        var ex = this.explosions[j];
-    	        if (ex.flash){
-    	            ex.age++;
-    	            if (ex.age > 3){ this.explosions.splice(j,1); continue; }
-    	            var fpx = ex.x*game.gridSize + game.viewportAdjustX;
-    	            var fpy = ex.y*game.gridSize + game.viewportAdjustY;
-    	            context.beginPath();
-    	            context.fillStyle = 'rgba(255,235,150,'+(0.85*(1-ex.age/3))+')';
-    	            context.arc(fpx, fpy, 4*(1-ex.age/4), 0, 2*Math.PI);
-    	            context.fill();
-    	            continue;
-    	        }
-    	        var life = ex.big ? 14 : 9;
-    	        ex.age++;
-    	        if (ex.age > life){ this.explosions.splice(j,1); continue; }
-    	        var px = ex.x*game.gridSize + game.viewportAdjustX;
+    // impact explosions (age advances on ticks; drawn every frame)
+    for (var j = this.explosions.length - 1; j >= 0; j--){
+        var ex = this.explosions[j];
+        if (ex.flash){
+            if (game.step){
+                ex.age++;
+                if (ex.age > 3){ this.explosions.splice(j,1); continue; }
+            }
+            var fpx = ex.x*game.gridSize + game.viewportAdjustX;
+            var fpy = ex.y*game.gridSize + game.viewportAdjustY;
+            context.beginPath();
+            context.fillStyle = 'rgba(255,235,150,'+(0.85*(1-ex.age/3))+')';
+            context.arc(fpx, fpy, 4*(1-ex.age/4), 0, 2*Math.PI);
+            context.fill();
+            continue;
+        }
+        var life = ex.big ? 14 : 9;
+        if (game.step){
+            ex.age++;
+            if (ex.age > life){ this.explosions.splice(j,1); continue; }
+        }
+        var px = ex.x*game.gridSize + game.viewportAdjustX;
     	        var py = ex.y*game.gridSize + game.viewportAdjustY;
     	        var t = ex.age/life;
     	        var r = (ex.big ? 15 : 9) * (0.4 + 0.6*t);
@@ -814,28 +1069,44 @@ $(function() {
     	        context.beginPath();
     	        context.arc(px, py, r, 0, 2*Math.PI);
     	        context.fill();
-    	        if (ex.big && ex.age==2){
-    	            for (var db=0; db<5; db++){
-    	                var dth = Math.random()*2*Math.PI, dv = 0.05+Math.random()*0.09;
-    	                game.debris.push({x:ex.x, y:ex.y, vx:Math.cos(dth)*dv, vy:Math.sin(dth)*dv, age:0});
-    	            }
-    	        }
+        // Engine v3: expanding shockwave ring + white impact core
+        if (t < 0.8){
+            var ringR = (ex.big ? 26 : 16) * (0.25 + 0.75*t);
+            context.strokeStyle = 'rgba(255,210,140,'+(0.5*(1-t))+')';
+            context.lineWidth = ex.big ? 2.5 : 1.5;
+            context.beginPath(); context.arc(px, py, ringR, 0, 2*Math.PI); context.stroke();
+            context.lineWidth = 1;
+        }
+        if (ex.age < 2){
+            context.fillStyle = 'rgba(255,255,255,'+(0.9*(1-ex.age/2))+')';
+            context.beginPath(); context.arc(px, py, (ex.big?7:4)*Math.max(0.25, 1-ex.age/3), 0, 2*Math.PI); context.fill();
+        }
+        if (game.step && ex.big && ex.age==2){
+            for (var db=0; db<fxCap(5); db++){
+                var dth = Math.random()*2*Math.PI, dv = 0.05+Math.random()*0.09;
+                game.debris.push({x:ex.x, y:ex.y, vx:Math.cos(dth)*dv, vy:Math.sin(dth)*dv, age:0});
+            }
+        }
     	    };
-    	    // flying debris
-    	    for (var j = game.debris.length - 1; j >= 0; j--){
-    	        var de = game.debris[j];
-    	        de.age++; de.x += de.vx; de.y += de.vy; de.vx *= 0.88; de.vy *= 0.88;
-    	        if (de.age > 15){ game.debris.splice(j,1); continue; }
-    	        context.fillStyle = 'rgba(40,32,24,'+(0.8*(1-de.age/15))+')';
-    	        context.fillRect(de.x*game.gridSize+game.viewportAdjustX, de.y*game.gridSize+game.viewportAdjustY, 2, 2);
-    	    };
+    // flying debris
+    for (var j = game.debris.length - 1; j >= 0; j--){
+        var de = game.debris[j];
+        if (game.step){
+            de.age++; de.x += de.vx; de.y += de.vy; de.vx *= 0.88; de.vy *= 0.88;
+            if (de.age > 15){ game.debris.splice(j,1); continue; }
+        }
+        context.fillStyle = 'rgba(40,32,24,'+(0.8*(1-de.age/15))+')';
+        context.fillRect(de.x*game.gridSize+game.viewportAdjustX, de.y*game.gridSize+game.viewportAdjustY, 2, 2);
+    };
     	    
-    	    // energy beams (Obelisk of Light)
-    	    for (var j = this.lasers.length - 1; j >= 0; j--){
-    	        var lz = this.lasers[j];
-    	        lz.age++;
-    	        if (lz.age > 10){ this.lasers.splice(j,1); continue; }
-    	        var a = 1 - lz.age/10;
+    // energy beams (Obelisk of Light)
+    for (var j = this.lasers.length - 1; j >= 0; j--){
+        var lz = this.lasers[j];
+        if (game.step){
+            lz.age++;
+            if (lz.age > 10){ this.lasers.splice(j,1); continue; }
+        }
+        var a = 1 - lz.age/10;
     	        var x1 = lz.x1*game.gridSize + game.viewportAdjustX;
     	        var y1 = lz.y1*game.gridSize + game.viewportAdjustY;
     	        var x2 = lz.x2*game.gridSize + game.viewportAdjustX;
@@ -920,13 +1191,25 @@ $(function() {
     	        }
 	        };
     	    
-    	    for (var i = objects.length - 1; i >= 0; i--){
-    	        if (objects[i].name != 'tiberium'){
-    	            objects[i].draw();
-    	            var fo = objects[i];
-    	            if (fo.hitFlash > 0){
-    	                fo.hitFlash--;
-    	                context.fillStyle = 'rgba(255,255,255,0.38)';
+    // Engine v2: cull objects outside the viewport (with a margin for tall/offset sprites)
+    var vx0 = game.viewportLeft, vy0 = game.viewportTop;
+    var vx1 = game.viewportLeft + (game.viewportWidth||game.screenWidth), vy1 = game.viewportTop + (game.viewportHeight||480);
+    var cgs = game.gridSize, culm = 32;
+    for (var i = objects.length - 1; i >= 0; i--){
+        if (objects[i].name != 'tiberium'){
+            var fo = objects[i];
+            var isV = (fo.type=='vehicle');
+            var fleft = fo.x*cgs + game.viewportAdjustX + (isV ? (fo.pixelOffsetX||0) : 0);
+            var ftop  = fo.y*cgs + game.viewportAdjustY + (isV ? (fo.pixelOffsetY||0) : 0);
+            var fright = fleft + (isV ? (fo.pixelWidth||16) : (fo.gridWidth||1)*cgs);
+            var fbottom = ftop + (isV ? (fo.pixelHeight||16) : (fo.gridHeight||1)*cgs);
+            if (fright < vx0 - culm || fleft > vx1 + culm || fbottom < vy0 - culm || ftop > vy1 + culm){
+                continue;
+            }
+            fo.draw();
+            if (fo.hitFlash > 0){
+                if (game.step) fo.hitFlash--;
+                context.fillStyle = 'rgba(255,255,255,0.38)';
     	                if (fo.type=='building' || fo.type=='turret'){
     	                    context.fillRect(fo.x*game.gridSize+game.viewportAdjustX,
     	                        fo.y*game.gridSize+game.viewportAdjustY,
@@ -1018,18 +1301,58 @@ $(function() {
 
     	    $('#debugger').html(html);
     	},
-    	animate: function(){
-    	    // main animation loop once game has started
-    	    if (game.debugMode){
+	animate: function(){
+	    // Engine v2: render one display frame into the 2x world buffer, then present
+	    worldCtx.setTransform(gameScale,0,0,gameScale,0,0);
+	    worldCtx.imageSmoothingEnabled = false;
+	    game.renderFrame();
+	    presentFrame();
+	},
+	startLoop: function(){
+	    // Engine v2: requestAnimationFrame rendering + fixed 50ms logic timestep.
+	    // Game logic (unit movement, bullets, animation frames) still ticks exactly
+	    // 20 times per second, but the screen redraws every display frame, so the
+	    // cursor, tooltips and pan stay fluid at any refresh rate.
+	    if (this.rafId != null) return;
+	    this.lastTs = 0; this.acc = 0;
+	    var frame = function(ts){
+	        if (game.rafId == null) return;
+	        game.rafId = requestAnimationFrame(frame);
+	        if (!game.lastTs){ game.lastTs = ts; }
+	        var dt = ts - game.lastTs;
+	        game.lastTs = ts;
+	        if (dt < 0){ dt = 0; }
+	        if (dt > 250){ dt = 250; }
+	        game.acc += dt;
+	        var step = false;
+	        while (game.acc >= game.animationTimeout){ game.acc -= game.animationTimeout; step = true; }
+	        game.step = step;
+	        game.animate();
+	    };
+	    if (window.requestAnimationFrame){
+	        this.rafId = requestAnimationFrame(frame);
+	    } else {
+	        this.rafId = setInterval(function(){ game.step = true; game.animate(); }, game.animationTimeout);
+	    }
+	},
+	stopLoop: function(){
+	    if (this.rafId != null){
+	        if (window.cancelAnimationFrame){ cancelAnimationFrame(this.rafId); } else { clearInterval(this.rafId); }
+	        this.rafId = null;
+	    }
+	},
+	renderFrame: function(){
+	    // main animation loop once game has started
+	    if (game.debugMode){
     	        game.showDebugger();
     	    }
     	    
-    	    if(levels.loaded===false || sidebar.loaded===false 
-    	        || vehicles.loaded===false || infantry.loaded===false 
-    	        || buildings.loaded===false || turrets.loaded===false
-    	        || overlay.loaded===false || mouse.loaded===false){
-    	        context.clearRect(0,0,canvas.width,canvas.height);
-    	        return;
+            if(levels.loaded===false || sidebar.loaded===false 
+                || vehicles.loaded===false || infantry.loaded===false
+                || buildings.loaded===false || turrets.loaded===false
+                || overlay.loaded===false || mouse.loaded===false){
+                context.clearRect(0,0,LOGIC_W,LOGIC_H);
+                return;
     	        
     	    }
     	    
@@ -1038,25 +1361,28 @@ $(function() {
     	        return;
     	    }
     	    
-    	    if (game.paused){
-    	        if (!game.pausedDrawn){
-    	            game.pausedDrawn = true;
-    	            context.fillStyle = 'rgba(0,0,0,0.55)';
-    	            context.fillRect(0,0,canvas.width,canvas.height);
-    	            context.textAlign = 'center';
-    	            context.fillStyle = '#e8c060';
-    	            context.font = '26px "Command and Conquer"';
-    	            context.fillText('BATTLE PAUSED', canvas.width/2, 240);
-    	            context.fillStyle = '#aaa';
-    	            context.font = '13px Arial';
-    	            context.fillText('press P to resume', canvas.width/2, 270);
-    	            context.textAlign = 'left';
-    	        }
-    	        return;
-    	    }
-    	    game.pausedDrawn = false;
-    	    
-    	    context.save();
+            if (game.paused){
+                if (!game.pausedDrawn){
+                    game.pausedDrawn = true;
+                    context.fillStyle = 'rgba(0,0,0,0.55)';
+                    context.fillRect(0,0,LOGIC_W,LOGIC_H);
+                    context.textAlign = 'center';
+                    context.fillStyle = '#e8c060';
+                    context.font = '26px "Command and Conquer"';
+                    context.fillText('BATTLE PAUSED', LOGIC_W/2, 240);
+                    context.fillStyle = '#aaa';
+                    context.font = '13px Arial';
+                    context.fillText('press P to resume', LOGIC_W/2, 270);
+                    context.textAlign = 'left';
+                }
+                return;
+            }
+            game.pausedDrawn = false;
+
+            // Engine v2: fresh world buffer each battle frame (menu/pause paths keep their own repaint)
+            context.clearRect(0,0,LOGIC_W,LOGIC_H);
+
+            context.save();
     	    // Draw the top panels
     	    // Draw sidebar if appropriate
     	    // set viewport
@@ -1077,9 +1403,38 @@ $(function() {
     	    // Draw the overlay
     	    // Draw the buildings
     	    // Any animation if necessary
-    	    game.moveObjects();
-    	    // Draw the units
-    	    game.drawObjects();
+        // Engine v2: movement + orders are logic-tick work (20 Hz), not per
+        // render frame — running this on every rAF frame made units move at
+        // display-refresh speed (e.g. 3x on a 60 Hz monitor).
+        if (game.step){
+            game.moveObjects();
+            // Engine v3: the logic tick advances tick-based periodics that
+            // used to be wall-clock intervals (deterministic for replays).
+            game.tick++;
+            if ((game.aiClock = (game.aiClock+1) % 20) == 0){ game.superTick(); game.aiTick(); }
+            if ((game.statusClock = (game.statusClock+1) % 60) == 0){ game.missionStatus(); }
+            if (!game.paused){ game.tiberiumGrowth(); }
+            // tick-based weapon reloads (was setTimeout)
+            for (var rli=0; rli<this.units.length; rli++){
+                var rlu = this.units[rli];
+                if (rlu.bulletFiring){ rlu.reloadTicks = (rlu.reloadTicks||0) - 1; if (rlu.reloadTicks <= 0){ rlu.bulletFiring = false; } }
+            }
+            for (var rli=0; rli<this.turrets.length; rli++){
+                var rlt = this.turrets[rli];
+                if (rlt.bulletFiring){ rlt.reloadTicks = (rlt.reloadTicks||0) - 1; if (rlt.reloadTicks <= 0){ rlt.bulletFiring = false; } }
+            }
+            // replay playback: re-issue recorded clicks on their recorded tick
+            if (game.replay && game.state == 'play'){
+                var rp = game.replay;
+                while (rp.idx < rp.clicks.length && rp.clicks[rp.idx][0] <= game.tick){
+                    var rc = rp.clicks[rp.idx++];
+                    game.replayClick(rc[1], rc[2], rc[3]);
+                }
+                if (rp.idx >= rp.clicks.length){ game.replay = null; }   // input stream finished - battle goes live
+            }
+        }
+        // Draw the units
+        game.drawObjects();
     	    
     	    //
     	    
@@ -1095,6 +1450,10 @@ $(function() {
     	    
     	    
     	    game.drawMessage();
+    	    // Engine v3: selected unit info card + mission transition wipe
+    	    if (game.selectedUnits.length){ game.drawInfoCard(); }
+    	    if (game.touchOn){ game.drawTouchRmb(); }
+    	    game.drawWipe();
     	    // show appropriate mouse cursor
     	    mouse.draw();
     	    
@@ -1448,25 +1807,34 @@ $(function() {
     	    if (game.skirmishMode){ return levels.levelDetails['skirmish']; }
     	    return levels.levelDetails[game.currentIds()[game.levelIndex]];
     	},
-    	start: function(){
-    	    mouse.loadAllCursors();
-    	    sounds.loadAll();
-    	    overlay.loadAll();
-    	    sidebar.load();
-    	    mouse.listenEvents();
-    	    fog.init();
-    	    game.titleImage = sidebar.preloadImage('htitle.jpeg');
-    	    game.theaterMap = sidebar.preloadImage('campaign/sarpedon-map.png');
-    	    game.logoImage = sidebar.preloadImage('logo-icon.png');
+    start: function(){
+        mouse.loadAllCursors();
+        sounds.loadAll();
+        overlay.loadAll();
+        sidebar.load();
+        mouse.listenEvents();
+        fog.init();
+        game.titleImage = sidebar.preloadImage('htitle.jpeg');
+        game.theaterMap = sidebar.preloadImage('campaign/sarpedon-map.png');
+        game.logoImage = sidebar.preloadImage('logo-icon.png');
+        // Engine v2: precomputed FX sprites (built once, drawn many times)
+        game.buildFxSprites();
     	    try {
     	        game.progress.gdi = Math.min(19, parseInt(localStorage.getItem('cncUnlocked_gdi')||localStorage.getItem('cncCampaignUnlocked')||'0',10)||0);
     	        game.progress.nod = Math.min(19, parseInt(localStorage.getItem('cncUnlocked_nod')||'0',10)||0);
     	        game.difficulty = localStorage.getItem('cncDifficulty')||'normal';
     	        if (!{easy:1,normal:1,hard:1}[game.difficulty]){ game.difficulty='normal'; }
     	    } catch(e){}
-    	    game.state = 'menu';
-    	    this.animationLoop = setInterval(this.animate,this.animationTimeout);
-    	},
+        game.state = 'menu';
+        // Engine v3: presentation settings + replay library
+        applySettings();
+        try {
+            var rl = JSON.parse(localStorage.getItem('osdReplays') || 'null');
+            if (rl && typeof rl == 'object'){ game.replayList = rl; }
+        } catch(e){}
+        this.startLoop();
+        fitDisplayCanvas();
+    },
     	saveProgress:function(){
     	    try {
     	        localStorage.setItem('cncUnlocked_gdi',''+game.progress.gdi);
@@ -1478,6 +1846,11 @@ $(function() {
     	    game.levelIndex = index;
     	    var id = game.skirmishMode ? 'skirmish' : game.currentIds()[index];
     	    var details = levels.levelDetails[id];
+        // Engine v3: capture the seed BEFORE any level setup consumes randoms
+        // (replays must re-enter the rng stream at exactly this point)
+        game.tick = 0; game.aiClock = 0; game.statusClock = 0; game.tibClock = 0; game.tibGrown = 0;
+        game.seed = rngState;              // battle is deterministic from here
+        game.recording = [];
     	    
     	    // wipe the battlefield
     	    game.units = []; game.buildings = []; game.turrets = [];
@@ -1504,22 +1877,26 @@ $(function() {
     	    
     	    game.currentLevel = levels.load(id);
     	    game.overlay = game.currentLevel.overlay;
-    	    // shoreline cells for the water shimmer
-    	    game.shoreCells = [];
-    	    var mg = game.currentLevel.mapGrid;
-    	    for (var sy=0; sy<31; sy++){
-    	        for (var sx=0; sx<31; sx++){
-    	            if (mg[sy] && mg[sy][sx]=='water'){
-    	                var landAdj = false;
-    	                if (sy>0 && (!mg[sy-1] || mg[sy-1][sx]!='water')) landAdj = true;
-    	                if (!landAdj && sy<30 && (!mg[sy+1] || mg[sy+1][sx]!='water')) landAdj = true;
-    	                if (!landAdj && sx>0 && mg[sy][sx-1]!='water') landAdj = true;
-    	                if (!landAdj && sx<30 && mg[sy][sx+1]!='water') landAdj = true;
-    	                if (landAdj){ game.shoreCells.push({x:sx, y:sy, h:Math.random()*6}); }
-    	            }
-    	        }
-    	    }
-    	    fog.init();
+    // shoreline cells for the water shimmer + water mask for the animated surface
+    game.shoreCells = [];
+    var mg = game.currentLevel.mapGrid;
+    game.currentLevel.waterMask = [];
+    for (var sy=0; sy<31; sy++){
+        var row = [];
+        game.currentLevel.waterMask[sy] = row;
+        for (var sx=0; sx<31; sx++){
+            if (mg[sy] && mg[sy][sx]=='water'){
+                row[sx] = true;
+                var landAdj = false;
+                if (sy>0 && (!mg[sy-1] || mg[sy-1][sx]!='water')) landAdj = true;
+                if (!landAdj && sy<30 && (!mg[sy+1] || mg[sy+1][sx]!='water')) landAdj = true;
+                if (!landAdj && sx>0 && mg[sy][sx-1]!='water') landAdj = true;
+                if (!landAdj && sx<30 && mg[sy][sx+1]!='water') landAdj = true;
+                if (landAdj){ game.shoreCells.push({x:sx, y:sy, h:Math.random()*6}); }
+            }
+        }
+    }
+    fog.init();
     	    game.viewportX = details.viewport.x;
     	    game.viewportY = details.viewport.y;
     	    
@@ -1531,6 +1908,9 @@ $(function() {
     	    var inf = setup.infantry||[];
     	    for (var i=0;i<inf.length;i++){ game.units.push(infantry.add(inf[i])); }
     	    for (var i=0;i<shipsSetup.length;i++){ game.units.push(ships.add(JSON.parse(JSON.stringify(shipsSetup[i])))); }
+	    // Engine v3: planted naval mines (enemy minefields on navy maps)
+	    var minesSetup = details.setup.mines||[];
+	    for (var mi=0;mi<minesSetup.length;mi++){ game.units.push(vehicles.add(JSON.parse(JSON.stringify(minesSetup[mi])))); }
     	    
     	    // dev sanity: flag mobile units placed on blocked terrain
     	    // (ridge turrets/structures are intentional, per the original layout)
@@ -1572,20 +1952,17 @@ $(function() {
     	    if (game.tiberiumLoop) clearInterval(game.tiberiumLoop);
     	    if (game.statusLoop) clearInterval(game.statusLoop);
     	    if (game.aiLoop) clearInterval(game.aiLoop);
-    	    game.tiberiumLoop = setInterval(function(){
-    	        if (game.state != 'play' || game.paused) return;
-    	        for (var i=0; i < game.overlay.length; i++) {
-    	            var o = game.overlay[i];
-    	            if (o.name == 'tiberium' && o.stage < 11){ o.stage++; }
-    	        }
-    	    },game.animationTimeout*40*600);
-    	    game.statusLoop = setInterval(game.missionStatus,3000);
-    	    game.aiLoop = setInterval(function(){ game.superTick(); game.aiTick(); },1000);
+        // Engine v3: periodic work runs on the tick clock (deterministic for
+        // replays) instead of wall-clock setInterval.
+        game.tiberiumLoop = game.statusLoop = game.aiLoop = null;
+        game.startWipe();
     	},
     	startSkirmish:function(){
     	    game.skirmishMode = true;
     	    game.faction = game.skirmishFaction;
-    	    levels.levelDetails['skirmish'] = makeSkirmish(game.skirmishMap, game.skirmishFaction);
+    	    // Engine v3: capture the seed before layout generation (replay determinism)
+	    game.skirmishSeed = rngState;
+	    levels.levelDetails['skirmish'] = makeSkirmish(game.skirmishMap, game.skirmishFaction, game.scudMode, game.skirmishSeed);
     	    game.startLevel(0);
     	},
     	stopLoops:function(){
@@ -1602,37 +1979,46 @@ $(function() {
     	    game.skirmishMode = false;
     	    game.state = 'menu';
     	},
-    	onWin:function(){
-    	    game.state = 'won';
-    	    sounds.play('mission_accomplished');
-    	    if (!game.skirmishMode && game.levelIndex+1 > game.progress[game.faction]){
-    	        game.progress[game.faction] = Math.min(19, game.levelIndex+1);
-    	        game.saveProgress();
-    	    }
-    	    game.stopLoops();
-    	},
-    	onLose:function(){
-    	    game.state = 'lost';
-    	    sounds.play('mission_failure');
-    	    game.stopLoops();
-    	},
-    	screenClick:function(){
-    	    var st = game.state;
-    	    if (st=='cutscene'){
-    	        game.state = game.cutscene.next;
-    	        if (game.state == 'complete'){ music.play('menu'); }
-    	        return;
-    	    }
+    onWin:function(){
+        game.state = 'won';
+        sounds.play('mission_accomplished');
+        if (!game.skirmishMode && game.levelIndex+1 > game.progress[game.faction]){
+            game.progress[game.faction] = Math.min(19, game.levelIndex+1);
+            game.saveProgress();
+        }
+        game.replaySave();
+        game.startWipe();
+        game.stopLoops();
+    },
+    onLose:function(){
+        game.state = 'lost';
+        sounds.play('mission_failure');
+        game.replaySave();
+        game.startWipe();
+        game.stopLoops();
+    },
+    screenClick:function(){
+        var st = game.state;
+        if (st=='cutscene'){
+            game.state = game.cutscene.next;
+            if (game.state == 'complete'){ music.play('menu'); }
+            return;
+        }
+        if (st=='settings' || st=='editor' || st=='replay'){
+            game.utilityClick(st);
+            return;
+        }
     	    if (st=='skirmish'){
     	        for (var i=0;i<game.menuRects.length;i++){
     	            var r = game.menuRects[i];
     	            if (mouse.x>=r.x && mouse.x<=r.x+r.w && mouse.y>=r.y && mouse.y<=r.y+r.h){
     	                sounds.play('button');
-    	                if (r.kind=='map'){ game.skirmishMap = (game.skirmishMap + r.dir + SKIRMISH_MAPS.length) % SKIRMISH_MAPS.length; }
-    	                if (r.kind=='fact'){ game.skirmishFaction = game.skirmishFaction=='gdi' ? 'nod' : 'gdi'; }
-    	                if (r.kind=='diff'){ game.difficulty = {easy:'normal',normal:'hard',hard:'easy'}[game.difficulty]; game.saveProgress(); }
-    	                if (r.kind=='launch'){ game.startSkirmish(); }
-    	                if (r.kind=='back'){ game.state='menu'; }
+                if (r.kind=='map'){ game.skirmishMap = (game.skirmishMap + r.dir + SKIRMISH_MAPS.length) % SKIRMISH_MAPS.length; }
+                if (r.kind=='fact'){ game.skirmishFaction = game.skirmishFaction=='gdi' ? 'nod' : 'gdi'; }
+                if (r.kind=='scud'){ game.scudMode = !game.scudMode; }
+                if (r.kind=='diff'){ game.difficulty = {easy:'normal',normal:'hard',hard:'easy'}[game.difficulty]; game.saveProgress(); }
+                if (r.kind=='launch'){ game.startSkirmish(); }
+                if (r.kind=='back'){ game.state='menu'; }
     	                return;
     	            }
     	        }
@@ -1643,8 +2029,11 @@ $(function() {
     	        for (var i=0;i<game.menuRects.length;i++){
     	            var r = game.menuRects[i];
     	            if (mouse.x>=r.x && mouse.x<=r.x+r.w && mouse.y>=r.y && mouse.y<=r.y+r.h){
-    	                if (r.kind=='faction'){ sounds.play('button'); game.faction = r.team; game.state='select'; return; }
-    	                if (r.kind=='skirmish'){ sounds.play('button'); game.state='skirmish'; return; }
+                if (r.kind=='faction'){ sounds.play('button'); game.faction = r.team; game.state='select'; return; }
+                if (r.kind=='skirmish'){ sounds.play('button'); game.state='skirmish'; return; }
+                if (r.kind=='settings'){ sounds.play('button'); game.state='settings'; return; }
+                if (r.kind=='editor'){ sounds.play('button'); game.state='editor'; return; }
+                if (r.kind=='replay'){ sounds.play('button'); game.state='replay'; return; }
     	                if (r.kind=='diff'){
     	                    sounds.play('button');
     	                    game.difficulty = {easy:'normal',normal:'hard',hard:'easy'}[game.difficulty];
@@ -1663,8 +2052,8 @@ $(function() {
     	        var d = game.currentDetails();
     	        var total = 0;
     	        for (var i=0;i<d.briefing.length;i++){ total += d.briefing[i].length; }
-    	        if (game.briefChars < total){ game.briefChars = total; return; }
-    	        game.state = 'play';
+        if (game.briefChars < total){ game.briefChars = total; return; }
+        game.state = 'play';
     	        game.stats.t0 = new Date().getTime();
     	        music.play(game.faction);
     	        sounds.play('reinforcements_have_arrived');
@@ -1688,10 +2077,554 @@ $(function() {
     	        game.state = 'menu';
     	    }
     	},
-    	drawScreen:function(){
-    	    var W = canvas.width, H = canvas.height;
-    	    var camp = game.campaigns[game.faction];
-    	    game.blink++;
+    // ================= ENGINE v3: WIPE, GROWTH, REPLAYS, INFO CARD =================
+    startWipe:function(){ this.wipe = {t:0, dur:26}; },
+    drawWipe:function(){
+        var w = this.wipe;
+        if (!w) return;
+        if (this.step){
+            w.t++;
+            if (w.t > w.dur){ this.wipe = null; return; }
+        }
+        var half = w.dur/2;
+        var a = w.t < half ? w.t/half : (w.dur - w.t)/half;
+        context.fillStyle = 'rgba(0,0,0,' + (0.92*a).toFixed(3) + ')';
+        context.fillRect(0, 0, LOGIC_W, LOGIC_H);
+    },
+    tiberiumGrowth:function(){
+        // Engine v3: tiberium regrows and slowly spreads to neighbouring land
+        // (the base game advanced one stage per 20 minutes).
+        this.tibClock++;
+        if (this.tibClock % 10 == 0){
+            for (var t=0; t<8; t++){
+                var gi = Math.floor(Math.random()*this.overlay.length);
+                var go = this.overlay[gi];
+                if (go && go.name=='tiberium' && go.stage < 11){ go.stage++; break; }
+            }
+        }
+        if (this.tibClock % 120 == 0 && this.tibGrown < 12){
+            var mg = this.currentLevel ? this.currentLevel.mapGrid : null;
+            if (!mg) return;
+            for (var a=0; a<24; a++){
+                var si = Math.floor(Math.random()*this.overlay.length);
+                var src = this.overlay[si];
+                if (!src || src.name != 'tiberium') continue;
+                var nx = src.x + Math.floor(Math.random()*3) - 1;
+                var ny = src.y + Math.floor(Math.random()*3) - 1;
+                if (nx<0 || ny<0 || nx>30 || ny>30) continue;
+                var cell = mg[ny] ? mg[ny][nx] : undefined;
+                if (cell == 'water' || cell == 'mountain') continue;
+                var taken = false;
+                for (var j=0; j<this.overlay.length; j++){
+                    if (this.overlay[j].name=='tiberium' && this.overlay[j].x==nx && this.overlay[j].y==ny){ taken = true; break; }
+                }
+                if (taken) continue;
+                this.overlay.push(overlay.add({name:'tiberium', x:nx, y:ny, stage:0}));
+                this.tibGrown++;
+                break;
+            }
+        }
+    },
+    // ---- replays: raw input stream replayed on the same seeded battle ----
+    replayClick:function(btn, x, y){
+        mouse.x = x; mouse.y = y;
+        mouse.insideCanvas = true;
+        mouse.gameX = x + game.viewportX - game.viewportLeft;
+        mouse.gameY = y + game.viewportY - game.viewportTop;
+        mouse.gridX = Math.floor(mouse.gameX / game.gridSize);
+        mouse.gridY = Math.floor(mouse.gameY / game.gridSize);
+        mouse.isOverFog = fog.isOver(mouse.gameX, mouse.gameY);
+        var ev = {pageX:x, pageY:y, which: btn==2 ? 3 : 1, preventDefault:function(){}, stopPropagation:function(){}};
+        mouse.click(ev, btn==2);
+    },
+    replaySave:function(){
+        if (this.replay) return;    // never re-save a battle being watched
+        var rec = this.recording;
+        if (!rec) return;   // zero-click (pure seed) battles are valid replays
+        var d = this.currentDetails();
+        var entry = {
+            title: d ? d.title : 'BATTLE',
+            date: new Date().toISOString().slice(0,16).replace('T',' '),
+            seed: this.seed,
+            skirmish: !!this.skirmishMode,
+            skirmishMap: this.skirmishMode ? this.skirmishMap : 0,
+            skirmishSeed: this.skirmishMode ? this.skirmishSeed : 0,
+            scudMode: this.skirmishMode ? !!this.scudMode : false,
+            faction: this.faction,
+            levelId: this.skirmishMode ? 'skirmish' : this.currentIds()[this.levelIndex],
+            clicks: rec
+        };
+        try {
+            this.replayList.unshift(entry);
+            if (this.replayList.length > 12) this.replayList.pop();
+            localStorage.setItem('osdReplays', JSON.stringify(this.replayList));
+            this.displayMessage('REPLAY SAVED TO LIBRARY', true);
+        } catch(e){}
+    },
+    replayPlay:function(idx){
+        var r = this.replayList[idx];
+        if (!r){ return; }
+        if (!r.clicks){ r.clicks = []; }
+        game.closeOverlay();
+        this.faction = r.faction;
+        this.skirmishMode = !!r.skirmish;
+        if (r.skirmish){
+            this.skirmishMap = r.skirmishMap || 0;
+            this.scudMode = !!r.scudMode;
+            levels.levelDetails['skirmish'] = makeSkirmish(this.skirmishMap, this.faction, this.scudMode, r.skirmishSeed || 1);
+        } else {
+            var sp = null;
+            for (var i=0; i<OPS.length; i++){ if (OPS[i].id == r.levelId){ sp = OPS[i]; break; } }
+            if (sp){ levels.levelDetails[r.levelId] = generateOp(sp, specSeed(r.levelId)); }
+        }
+        rngState = (r.seed >>> 0) || 1;   // restore the exact recorded state
+        this.replay = {clicks: r.clicks, idx: 0};
+        if (r.skirmish){
+            this.startLevel(0);
+        } else {
+            var li = this.currentIds().indexOf(r.levelId);
+            this.startLevel(li < 0 ? 0 : li);
+        }
+        this.state = 'play';    // skip the briefing so the click clock aligns
+        if (!this.stats) this.stats = {};
+        this.stats.t0 = new Date().getTime();
+        this.startWipe();
+    },
+    replayExport:function(idx){
+        var r = this.replayList[idx];
+        if (!r) return;
+        try {
+            var blob = new Blob([JSON.stringify(r, null, 1)], {type:'application/json'});
+            var a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'osd-replay-' + String(r.title||'battle').replace(/[^a-z0-9-]/gi,'_').toLowerCase() + '.json';
+            a.click();
+        } catch(e){}
+    },
+    replayImport:function(){
+        var inp = document.createElement('input');
+        inp.type = 'file'; inp.accept = '.json,application/json';
+        inp.onchange = function(){
+            var f = inp.files && inp.files[0];
+            if (!f) return;
+            var rd = new FileReader();
+            rd.onload = function(){
+                try {
+                    var r = JSON.parse(String(rd.result));
+                    if (!r || !r.clicks || !r.seed) throw new Error('bad replay file');
+                    game.replayList.unshift(r);
+                    if (game.replayList.length > 12) game.replayList.pop();
+                    try { localStorage.setItem('osdReplays', JSON.stringify(game.replayList)); } catch(e2){}
+                    game.displayMessage('REPLAY IMPORTED', true);
+                } catch(e){ game.displayMessage('IMPORT FAILED: ' + e.message, true); }
+            };
+            rd.readAsText(f);
+        };
+        inp.click();
+    },
+    // ---- DOM overlay helpers (no server, works from file://) ----
+    domOverlay:function(buildFn){
+        game.closeOverlay();
+        var div = document.createElement('div');
+        div.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.78);z-index:9999;box-sizing:border-box;';
+        buildFn(div);
+        document.body.appendChild(div);
+        game.overlayEl = div;
+    },
+    closeOverlay:function(){
+        if (this.overlayEl && this.overlayEl.parentNode){ this.overlayEl.parentNode.removeChild(this.overlayEl); }
+        this.overlayEl = null;
+    },
+    // ---- settings screen ----
+    drawSettingsScreen:function(){
+        var W = LOGIC_W, H = LOGIC_H;
+        context.fillStyle = 'black'; context.fillRect(0,0,W,H);
+        context.textAlign = 'center';
+        context.fillStyle = '#e8c060'; context.font = '24px "Command and Conquer"';
+        context.fillText('SETTINGS', W/2, 56);
+        context.fillStyle = '#888'; context.font = '11px Arial';
+        context.fillText('changes apply immediately and are saved in this browser', W/2, 76);
+        game.menuRects = [];
+        var rows = [
+            {k:'scale', label:'RENDER SCALE', val: gameSettings.scale=='auto' ? 'AUTO (' + Math.min(window.devicePixelRatio||1,2) + 'x)' : gameSettings.scale + 'x'},
+            {k:'ambient', label:'AMBIENT LIGHTING', val: gameSettings.ambient ? 'ON' : 'OFF'},
+            {k:'water', label:'ANIMATED WATER', val: gameSettings.water ? 'ON' : 'OFF'},
+            {k:'shadows', label:'UNIT SHADOWS', val: gameSettings.shadows ? 'ON' : 'OFF'},
+            {k:'fx', label:'FX QUALITY', val: gameSettings.fx.toUpperCase()},
+            {k:'contrast', label:'HIGH-CONTRAST SELECTION', val: gameSettings.contrast ? 'ON' : 'OFF'}
+        ];
+        for (var i=0; i<rows.length; i++){
+            var y = 108 + i*44;
+            game.menuRects.push({x:W/2-190, y:y-18, w:380, h:36, kind:'setrow', key:rows[i].k});
+            context.strokeStyle = '#556'; context.strokeRect(W/2-190, y-18, 380, 36);
+            context.fillStyle = '#ccc'; context.font = '14px "Command and Conquer"';
+            context.textAlign = 'left';
+            context.fillText(rows[i].label, W/2-178, y+4);
+            context.textAlign = 'right';
+            context.fillStyle = '#8fd0ff';
+            context.fillText(rows[i].val, W/2+178, y+4);
+            context.textAlign = 'center';
+        }
+        game.menuRects.push({x:W/2-70, y:440, w:140, h:32, kind:'setback'});
+        context.strokeStyle = '#556'; context.strokeRect(W/2-70, 440, 140, 32);
+        context.fillStyle = '#aaa'; context.font = '14px "Command and Conquer"';
+        context.fillText('BACK', W/2, 461);
+    },
+    // ---- mission editor ----
+    editorSpecs:function(){
+        var out = [];
+        for (var i=0; i<OPS.length; i++){ if (OPS[i].faction == this.editorFaction) out.push(OPS[i]); }
+        return out;
+    },
+    playSpec:function(sp){
+        game.closeOverlay();
+        this.faction = sp.faction;
+        this.skirmishMode = true;
+        this.scudMode = false;
+        levels.levelDetails['skirmish'] = generateOp(sp, specSeed(sp.id));
+        this.startLevel(0);
+    },
+    editorRecompile:function(sp){
+        levels.levelDetails[sp.id] = generateOp(sp, specSeed(sp.id));
+    },
+    drawEditorScreen:function(){
+        var W = LOGIC_W, H = LOGIC_H;
+        context.fillStyle = 'black'; context.fillRect(0,0,W,H);
+        context.textAlign = 'center';
+        context.fillStyle = '#e8c060'; context.font = '22px "Command and Conquer"';
+        context.fillText('MISSION EDITOR', W/2, 44);
+        context.fillStyle = '#777'; context.font = '10px Arial';
+        context.fillText('Act II operations are compact specs - edit, test, export and import them as JSON', W/2, 62);
+        game.menuRects = [];
+        // faction tabs
+        var fts = ['gdi','nod'];
+        for (var fi=0; fi<2; fi++){
+            var fx = 24 + fi*112;
+            game.menuRects.push({x:fx, y:74, w:104, h:22, kind:'efac', team:fts[fi]});
+            context.strokeStyle = this.editorFaction==fts[fi] ? this.campaigns[fts[fi]].color : '#556';
+            context.strokeRect(fx, 74, 104, 22);
+            context.fillStyle = this.editorFaction==fts[fi] ? this.campaigns[fts[fi]].color : '#888';
+            context.font = '12px "Command and Conquer"';
+            context.fillText(fts[fi].toUpperCase(), fx+52, 89);
+        }
+        // spec list (left)
+        var specs = this.editorSpecs();
+        if (this.editorIndex >= specs.length) this.editorIndex = 0;
+        for (var i=0; i<specs.length; i++){
+            var y = 118 + i*16;
+            game.menuRects.push({x:24, y:y-11, w:220, h:14, kind:'esel', idx:i});
+            var sel = i == this.editorIndex;
+            context.strokeStyle = sel ? '#e8c060' : '#334';
+            context.strokeRect(24, y-11, 220, 14);
+            if (sel){ context.fillStyle = 'rgba(232,192,96,0.12)'; context.fillRect(25, y-10, 218, 12); }
+            context.textAlign = 'left';
+            context.fillStyle = sel ? '#e8c060' : '#999';
+            context.font = '10px "Command and Conquer"';
+            context.fillText((i+1)+'. ' + specs[i].t, 30, y);
+            context.textAlign = 'center';
+        }
+        // edit panel (right)
+        var sp = specs[this.editorIndex];
+        context.strokeStyle = '#556'; context.strokeRect(258, 100, 362, 330);
+        context.textAlign = 'left';
+        context.fillStyle = '#8fd0ff'; context.font = '13px "Command and Conquer"';
+        context.fillText(sp.id.toUpperCase() + '  -  ACT II OPERATION', 270, 118);
+        var fields = [
+            {k:'map', label:'MAP', val: (sp.map+1) + ' - ' + (SKIRMISH_MAPS[sp.map] ? SKIRMISH_MAPS[sp.map].label : '')},
+            {k:'side', label:'START SIDE', val: sp.side ? 'EAST' : 'WEST'},
+            {k:'tier', label:'ENEMY TIER', val: '' + sp.tier},
+            {k:'navy', label:'NAVY', val: sp.navy ? ('' + sp.navy) : 'NONE'},
+            {k:'amb', label:'WEATHER', val: sp.amb ? String(sp.amb).toUpperCase() : 'CLEAR'}
+        ];
+        for (var f=0; f<fields.length; f++){
+            var fy = 140 + f*24;
+            game.menuRects.push({x:270, y:fy-14, w:338, h:20, kind:'efield', key:fields[f].k});
+            context.fillStyle = '#999'; context.font = '11px "Command and Conquer"';
+            context.fillText(fields[f].label, 278, fy);
+            context.textAlign = 'right';
+            context.fillStyle = '#e8c060';
+            context.fillText(fields[f].val + '  >', 600, fy);
+            context.textAlign = 'left';
+        }
+        context.fillStyle = '#777'; context.font = '9px Arial';
+        var ob = String(sp.obj).split('\\n');
+        context.fillText(ob[0] || '', 270, 268);
+        context.fillText(ob[1] || '', 270, 280);
+        // action buttons
+        var acts = [
+            {kind:'eimport', label:'IMPORT JSON', x:270, y:300},
+            {kind:'edup', label:'DUPLICATE', x:448, y:300},
+            {kind:'etext', label:'EDIT TEXT', x:270, y:332},
+            {kind:'eexport', label:'EXPORT JSON', x:448, y:332},
+            {kind:'edel', label:'DELETE', x:270, y:364, danger:true}
+        ];
+        for (var b=0; b<acts.length; b++){
+            var ab = acts[b];
+            game.menuRects.push({x:ab.x, y:ab.y, w:178, h:24, kind:ab.kind});
+            context.strokeStyle = ab.danger ? '#633' : '#556';
+            context.strokeRect(ab.x, ab.y, 178, 24);
+            context.fillStyle = ab.danger ? '#c66' : '#ccc';
+            context.font = '11px "Command and Conquer"';
+            context.fillText(ab.label, ab.x+89, ab.y+15);
+        }
+        game.menuRects.push({x:270, y:400, w:300, h:34, kind:'etest'});
+        context.strokeStyle = '#3a6a3a'; context.strokeRect(270, 400, 300, 34);
+        context.fillStyle = '#7fdc7f'; context.font = '14px "Command and Conquer"';
+        context.fillText('TEST MISSION', 420, 422);
+        game.menuRects.push({x:578, y:400, w:42, h:34, kind:'eback'});
+        context.strokeStyle = '#556'; context.strokeRect(578, 400, 42, 34);
+        context.fillStyle = '#aaa'; context.font = '12px "Command and Conquer"';
+        context.fillText('<', 599, 421);
+        context.fillStyle = '#666'; context.font = '10px Arial';
+        context.fillText('Specs recompile instantly - the campaign list and this editor stay in sync.', W/2, 452);
+    },
+    // ---- replay library screen ----
+    drawReplayScreen:function(){
+        var W = LOGIC_W, H = LOGIC_H;
+        context.fillStyle = 'black'; context.fillRect(0,0,W,H);
+        context.textAlign = 'center';
+        context.fillStyle = '#e8c060'; context.font = '24px "Command and Conquer"';
+        context.fillText('REPLAYS', W/2, 52);
+        context.fillStyle = '#888'; context.font = '10px Arial';
+        context.fillText('battles are recorded automatically and re-run from the recorded seed + click stream', W/2, 70);
+        game.menuRects = [];
+        var list = this.replayList;
+        if (!list.length){
+            context.fillStyle = '#666'; context.font = '12px Arial';
+            context.fillText('No replays yet - win or lose a battle to record one.', W/2, 190);
+        }
+        for (var i=0; i<Math.min(list.length, 10); i++){
+            var r = list[i];
+            var y = 108 + i*36;
+            game.menuRects.push({x:24, y:y-16, w:396, h:30, kind:'rplay', idx:i});
+            game.menuRects.push({x:428, y:y-16, w:96, h:30, kind:'rexport', idx:i});
+            game.menuRects.push({x:532, y:y-16, w:88, h:30, kind:'rdelete', idx:i});
+            context.strokeStyle = '#556';
+            context.strokeRect(24, y-16, 396, 30);
+            context.strokeRect(428, y-16, 96, 30);
+            context.strokeRect(532, y-16, 88, 30);
+            context.textAlign = 'left';
+            context.fillStyle = '#ccc'; context.font = '12px "Command and Conquer"';
+            context.fillText((i+1)+'. ' + (r.title||'BATTLE'), 34, y);
+            context.fillStyle = '#777'; context.font = '9px Arial';
+            context.fillText(r.date + '  -  ' + r.faction.toUpperCase() + (r.scudMode ? ' (vs SCUD)' : '') + '  -  ' + (r.clicks?r.clicks.length:0) + ' inputs', 34, y+10);
+            context.textAlign = 'center';
+            context.fillStyle = '#7fdc7f'; context.font = '11px "Command and Conquer"';
+            context.fillText('PLAY', 476, y);
+            context.fillStyle = '#8fd0ff';
+            context.fillText('SAVE', 576, y);
+            context.fillStyle = '#c66';
+            context.fillText('DEL', 576, y+11);
+        }
+        game.menuRects.push({x:W/2-160, y:452, w:150, h:32, kind:'rimport'});
+        game.menuRects.push({x:W/2+10, y:452, w:150, h:32, kind:'rback'});
+        context.strokeStyle = '#556';
+        context.strokeRect(W/2-160, 452, 150, 32);
+        context.strokeRect(W/2+10, 452, 150, 32);
+        context.fillStyle = '#ccc'; context.font = '13px "Command and Conquer"';
+        context.fillText('IMPORT .json', W/2-85, 473);
+        context.fillText('BACK', W/2+85, 473);
+    },
+    // ---- utility screen clicks ----
+    utilityClick:function(st){
+        for (var i=0; i<game.menuRects.length; i++){
+            var r = game.menuRects[i];
+            if (mouse.x>=r.x && mouse.x<=r.x+r.w && mouse.y>=r.y && mouse.y<=r.y+r.h){
+                sounds.play('button');
+                var s = gameSettings;
+                if (r.kind == 'setrow'){
+                    var k = r.key;
+                    if (k == 'scale'){ s.scale = s.scale=='auto' ? '1' : s.scale=='1' ? '2' : 'auto'; }
+                    else if (k == 'fx'){ s.fx = s.fx=='low' ? 'med' : s.fx=='med' ? 'high' : 'low'; }
+                    else { s[k] = !s[k]; }
+                    try { localStorage.setItem('osdSettings', JSON.stringify(s)); } catch(e){}
+                    applySettings();
+                    return;
+                }
+                if (r.kind == 'setback'){ game.state = 'menu'; return; }
+                if (st == 'editor'){
+                    var specs = game.editorSpecs();
+                    if (r.kind == 'efac'){
+                        game.editorFaction = r.team; game.editorIndex = 0;
+                    } else if (r.kind == 'esel'){
+                        game.editorIndex = r.idx;
+                    } else if (r.kind == 'efield'){
+                        var sp = specs[game.editorIndex];
+                        if (sp){
+                            var k2 = r.key;
+                            if (k2 == 'map'){ sp.map = (sp.map + 1) % SKIRMISH_MAPS.length; }
+                            else if (k2 == 'side'){ sp.side = sp.side ? 0 : 1; }
+                            else if (k2 == 'tier'){ sp.tier = sp.tier >= 4 ? 1 : sp.tier + 1; }
+                            else if (k2 == 'navy'){ sp.navy = sp.navy >= 2 ? 0 : sp.navy + 1; }
+                            else if (k2 == 'amb'){
+                                var amps = [null, 'dusk', 'night', 'rain'];
+                                sp.amb = amps[(amps.indexOf(sp.amb)+1) % amps.length];
+                            }
+                            game.editorRecompile(sp);
+                        }
+                    } else if (r.kind == 'etest'){
+                        if (specs[game.editorIndex]){ game.playSpec(specs[game.editorIndex]); }
+                    } else if (r.kind == 'etext'){
+                        var sp2 = specs[game.editorIndex];
+                        if (sp2){
+                            game.domOverlay(function(div){
+                                div.innerHTML = '<div style="margin:70px auto;width:520px;background:#111;border:1px solid #556;padding:16px;color:#ccc;font:12px Arial;">' +
+                                    '<div style="margin-bottom:10px;font-size:14px;color:#e8c060;">MISSION TEXT - ' + sp2.id.toUpperCase() + '</div>' +
+                                    'TITLE<br><input id="osd-t" style="width:100%;box-sizing:border-box;background:#000;color:#fff;border:1px solid #556;padding:4px;" value="' + String(sp2.t).replace(/"/g,'&quot;') + '"><br><br>' +
+                                    'OBJECTIVE<br><textarea id="osd-o" rows="4" style="width:100%;box-sizing:border-box;background:#000;color:#fff;border:1px solid #556;">' + String(sp2.obj).replace(/</g,'&lt;') + '</textarea><br><br>' +
+                                    '<button id="osd-ok" style="margin-right:8px;padding:4px 18px;">OK</button><button id="osd-cancel" style="padding:4px 18px;">CANCEL</button></div>';
+                                div.querySelector('#osd-cancel').onclick = function(){ game.closeOverlay(); };
+                                div.querySelector('#osd-ok').onclick = function(){
+                                    sp2.t = div.querySelector('#osd-t').value || sp2.t;
+                                    sp2.obj = div.querySelector('#osd-o').value || sp2.obj;
+                                    game.editorRecompile(sp2);
+                                    game.closeOverlay();
+                                };
+                            });
+                        }
+                    } else if (r.kind == 'eexport'){
+                        game.domOverlay(function(div){
+                            var ta = document.createElement('textarea');
+                            ta.style.cssText = 'margin:30px auto;display:block;width:520px;height:300px;background:#000;color:#8f8;border:1px solid #556;font:10px monospace;';
+                            ta.value = JSON.stringify(OPS, null, 1);
+                            var btns = document.createElement('div');
+                            btns.style.cssText = 'text-align:center;margin-bottom:24px;';
+                            btns.innerHTML = '<a id="osd-dl" style="color:#8fd0ff;margin-right:16px;">DOWNLOAD .json</a><button id="osd-close2" style="padding:4px 18px;">CLOSE</button>';
+                            div.appendChild(ta); div.appendChild(btns);
+                            ta.onclick = function(){ ta.select(); };
+                            btns.querySelector('#osd-close2').onclick = function(){ game.closeOverlay(); };
+                            btns.querySelector('#osd-dl').onclick = function(){
+                                var blob = new Blob([ta.value], {type:'application/json'});
+                                var a = document.createElement('a');
+                                a.href = URL.createObjectURL(blob);
+                                a.download = 'operation-silent-dawn-missions.json';
+                                a.click();
+                            };
+                        });
+                    } else if (r.kind == 'eimport'){
+                        var inp = document.createElement('input');
+                        inp.type = 'file'; inp.accept = '.json,application/json';
+                        inp.onchange = function(){
+                            var f = inp.files && inp.files[0];
+                            if (!f) return;
+                            var rd = new FileReader();
+                            rd.onload = function(){
+                                try {
+                                    var data = JSON.parse(String(rd.result));
+                                    if (!data || data.length < 8) throw new Error('expected a mission spec array');
+                                    for (var vi=0; vi<data.length; vi++){
+                                        if (!data[vi].id || !data[vi].faction || !data[vi].t) throw new Error('bad entry ' + vi);
+                                    }
+                                    OPS = data;
+                                    for (var vj=0; vj<OPS.length; vj++){
+                                        levels.levelDetails[OPS[vj].id] = generateOp(OPS[vj], specSeed(OPS[vj].id));
+                                    }
+                                    game.editorIndex = 0;
+                                    game.displayMessage('MISSIONS IMPORTED', true);
+                                } catch(e){ game.displayMessage('IMPORT FAILED: ' + e.message, true); }
+                            };
+                            rd.readAsText(f);
+                        };
+                        inp.click();
+                    } else if (r.kind == 'edup'){
+                        var sp3 = specs[game.editorIndex];
+                        if (sp3){
+                            var copy = JSON.parse(JSON.stringify(sp3));
+                            var maxN = 0;
+                            for (var di=0; di<OPS.length; di++){
+                                var dm = String(OPS[di].id).match(/(\d+)$/);
+                                if (OPS[di].faction == sp3.faction && dm){ maxN = Math.max(maxN, +dm[1]); }
+                            }
+                            copy.id = sp3.faction + (maxN + 1);
+                            OPS.splice(OPS.indexOf(sp3) + 1, 0, copy);
+                            var cids = game.campaigns[sp3.faction].ids;
+                            if (cids.length < 20){ cids.push(copy.id); }
+                            game.editorRecompile(copy);
+                            game.editorIndex++;
+                        }
+                    } else if (r.kind == 'edel'){
+                        var sp4 = specs[game.editorIndex];
+                        if (sp4 && sp4 && specs.length > 1){
+                            var cids2 = game.campaigns[sp4.faction].ids;
+                            var ii = cids2.indexOf(sp4.id);
+                            if (ii >= 0) cids2.splice(ii, 1);
+                            delete levels.levelDetails[sp4.id];
+                            OPS.splice(OPS.indexOf(sp4), 1);
+                            if (game.editorIndex >= game.editorSpecs().length) game.editorIndex = 0;
+                        }
+                    } else if (r.kind == 'eback'){
+                        game.state = 'menu';
+                    }
+                    return;
+                }
+                if (st == 'replay'){
+                    if (r.kind == 'rplay'){ game.replayPlay(r.idx); }
+                    else if (r.kind == 'rexport'){ game.replayExport(r.idx); }
+                    else if (r.kind == 'rdelete'){
+                        game.replayList.splice(r.idx, 1);
+                        try { localStorage.setItem('osdReplays', JSON.stringify(game.replayList)); } catch(e){}
+                    }
+                    else if (r.kind == 'rimport'){ game.replayImport(); }
+                    else if (r.kind == 'rback'){ game.state = 'menu'; }
+                    return;
+                }
+            }
+        }
+    },
+    // ---- selected unit info card ----
+    drawInfoCard:function(){
+        var n = this.selectedUnits.length;
+        if (!n) return;
+        var u = this.selectedUnits[0];
+        var x = 6, y = LOGIC_H - 82, w = 210, h = 72;
+        context.fillStyle = 'rgba(0,0,0,0.72)';
+        context.fillRect(x, y, w, h);
+        context.strokeStyle = u.team == this.currentLevel.team ? '#7fdc7f' : '#ff5040';
+        context.strokeRect(x, y, w, h);
+        context.textAlign = 'left';
+        context.fillStyle = '#e8c060';
+        context.font = '13px "Command and Conquer"';
+        var name = (u.label || u.name || '').toUpperCase();
+        if (n > 1) name += '  x' + n;
+        context.fillText(name, x+8, y+16);
+        var hp = 0, maxhp = 0;
+        for (var i=0; i<n; i++){ hp += Math.max(0, this.selectedUnits[i].health); maxhp += (this.selectedUnits[i].hitPoints||1); }
+        var hpr = maxhp ? hp/maxhp : 0;
+        context.fillStyle = '#222'; context.fillRect(x+8, y+24, w-66, 7);
+        context.fillStyle = hpr>0.5 ? '#6fdc6f' : (hpr>0.25 ? '#e8c060' : '#ff5040');
+        context.fillRect(x+8, y+24, (w-66)*hpr, 7);
+        context.fillStyle = '#999'; context.font = '10px Arial';
+        var cost = (vehicles.types[u.name] && vehicles.types[u.name].cost) || (infantry.types[u.name] && infantry.types[u.name].cost) || 0;
+        var line = 'HP ' + Math.round(hp) + ' / ' + Math.round(maxhp);
+        if (cost) line += '    COST ' + cost;
+        context.fillText(line, x+8, y+46);
+        var ot = (u.orders && u.orders.type) || 'idle';
+        if (u.orders && u.orders.type=='attack') ot = 'attack: ' + ((u.orders.target && (u.orders.target.label || u.orders.target.name)) || 'target');
+        context.fillStyle = '#8fd0ff';
+        context.fillText('ORDER: ' + ot.toUpperCase(), x+8, y+60);
+        context.textAlign = 'center';
+    },
+    drawTouchRmb:function(){
+        // Engine v3: virtual right-click button (touched devices)
+        var r = this.touchRmbRect || {x:396, y:442, w:56, h:56};
+        context.fillStyle = 'rgba(20,24,30,0.55)';
+        context.beginPath();
+        context.arc(r.x+r.w/2, r.y+r.h/2, r.w/2, 0, 2*Math.PI);
+        context.fill();
+        context.strokeStyle = 'rgba(255,210,74,0.8)';
+        context.lineWidth = 2;
+        context.stroke();
+        context.lineWidth = 1;
+        context.fillStyle = 'rgba(255,235,190,0.9)';
+        context.font = '10px Arial';
+        context.textAlign = 'center';
+        context.fillText('RMB', r.x+r.w/2, r.y+r.h/2+3);
+        context.textAlign = 'left';
+    },
+drawScreen:function(){
+        var W = LOGIC_W, H = LOGIC_H;
+        var camp = game.campaigns[game.faction];
+        if (game.step) game.blink++;
     	    context.fillStyle = 'black';
     	    context.fillRect(0,0,W,H);
     	    context.textAlign = 'center';
@@ -1752,9 +2685,24 @@ $(function() {
     	        context.font = '16px "Command and Conquer"';
     	        context.fillText('DIFFICULTY :  '+game.difficulty.toUpperCase(), W/2, dy+24);
     	        
-    	        context.fillStyle = '#888';
-    	        context.font = '11px Arial';
-    	        context.fillText('Select a campaign  -  progress and difficulty are saved in this browser', W/2, 436);
+        // Engine v3: utility screens
+        var utilBtns = [
+            {kind:'settings', label:'SETTINGS', x:20},
+            {kind:'editor', label:'MISSION EDITOR', x:225},
+            {kind:'replay', label:'REPLAYS', x:430}
+        ];
+        for (var ubi=0; ubi<3; ubi++){
+            var ub = utilBtns[ubi];
+            game.menuRects.push({x:ub.x, y:398, w:190, h:26, kind:ub.kind});
+            context.strokeStyle = '#445';
+            context.strokeRect(ub.x, 398, 190, 26);
+            context.fillStyle = '#9ab';
+            context.font = '12px "Command and Conquer"';
+            context.fillText(ub.label, ub.x+95, 416);
+        }
+        context.fillStyle = '#888';
+        context.font = '11px Arial';
+        context.fillText('Select a campaign  -  progress and difficulty are saved in this browser', W/2, 436);
     	        context.fillText('In battle:  P pauses  -  Options tab quits to menu  -  Ctrl+0-9 control groups', W/2, 456);
     	        context.fillStyle = '#555';
     	        context.fillText('2026 - DRVsoft   |   fan project on A. R. Shankar\'s open-source HTML5 engine   |   no commercial use', W/2, H-14);
@@ -1829,12 +2777,28 @@ $(function() {
     	        context.fillStyle = '#aaa';
     	        context.font = '14px "Command and Conquer"';
     	        context.fillText('BACK', W/2, 462);
-    	        context.fillStyle = '#666'; context.font='11px Arial';
-    	        context.fillText('Superweapons, air support and naval patrols enabled - random side placement', W/2, H-20);
-    	    }
-    	    else if (game.state=='cutscene'){
-    	        game.drawCutscene();
-    	    }
+        // Engine v3: enemy doctrine row (SCUD = mixed GDI/Nod force)
+        game.menuRects.push({x:W/2-170,y:318,w:340,h:26,kind:'scud'});
+        context.strokeStyle = game.scudMode ? '#c090ff' : '#556';
+        context.strokeRect(W/2-170,318,340,26);
+        context.fillStyle = game.scudMode ? '#c090ff' : '#888';
+        context.font = '14px "Command and Conquer"';
+        context.fillText('ENEMY DOCTRINE :  ' + (game.scudMode ? 'SCUD (MIXED FORCE)' : 'STANDARD'), W/2, 336);
+        context.fillStyle = '#666'; context.font='11px Arial';
+        context.fillText('Superweapons, air support and naval patrols enabled - random side placement', W/2, H-20);
+    }
+    else if (game.state=='settings'){
+        game.drawSettingsScreen();
+    }
+    else if (game.state=='editor'){
+        game.drawEditorScreen();
+    }
+    else if (game.state=='replay'){
+        game.drawReplayScreen();
+    }
+    else if (game.state=='cutscene'){
+        game.drawCutscene();
+    }
     	    else if (game.state=='briefmap'){
     	        var d = game.currentDetails();
     	        if (game.theaterMap && game.theaterMap.width){
@@ -1908,8 +2872,8 @@ $(function() {
     	        context.fillText(game.faction=='gdi' ?
     	            '- INCOMING TRANSMISSION - EVA -' :
     	            '- THE VOICE OF KANE SPEAKS THROUGH SETH -', W/2, 92);
-    	        game.briefChars += 2;
-    	        var remaining = game.briefChars;
+	        if (game.step) game.briefChars += 2;
+	        var remaining = game.briefChars;
     	        context.textAlign = 'left';
     	        context.font = '14px "Courier New", monospace';
     	        context.fillStyle = game.faction=='gdi' ? '#7fdc7f' : '#e8a080';
@@ -2009,11 +2973,12 @@ $(function() {
     	        mouse.cursor = mouse.cursors['default'];
     	        mouse.drawCursor();
     	    }
+    	    game.drawWipe();
     	},
     	cutscene:null,
-    	drawCutscene:function(){
-    	    var W = canvas.width, H = canvas.height;
-    	    var cs = game.cutscene; cs.t++;
+    drawCutscene:function(){
+        var W = LOGIC_W, H = LOGIC_H;
+        var cs = game.cutscene; if (game.step) cs.t++;
     	    var t = cs.t;
     	    context.textAlign = 'center';
     	    if (cs.key=='gdi-intro'){
@@ -2228,21 +3193,25 @@ $(function() {
     	        if (pools.length){
     	            var kind = pools.length==2 ? (Math.random()<0.45?'i':'v') : pools[0];
     	            if (kind=='i'){
-    	                var name = ai.infantry[Math.floor(Math.random()*ai.infantry.length)];
+    	                var pick = ai.infantry[Math.floor(Math.random()*ai.infantry.length)];
+                 var name = pick && pick.name ? pick.name : pick;
+                 var prow = pick && pick.row;
     	                var cost = infantry.types[name] ? infantry.types[name].cost : 100000;
     	                if (ai.credits >= cost){
     	                    ai.credits -= cost;
-    	                    game.units.push(infantry.add({name:name,team:eTeam,
+    	                    game.units.push(infantry.add({name:name,team:eTeam,factionRow:prow,
     	                        x:infBldg.x + infBldg.gridWidth/2 + (Math.random()*2-1),
     	                        y:infBldg.y + infBldg.gridHeight + 0.5,
     	                        orders:{type:'guard'}}));
     	                }
     	            } else {
-    	                var name = ai.vehicles[Math.floor(Math.random()*ai.vehicles.length)];
+    	                var pick = ai.vehicles[Math.floor(Math.random()*ai.vehicles.length)];
+                 var name = pick && pick.name ? pick.name : pick;
+                 var prow = pick && pick.row;
     	                var cost = vehicles.types[name] ? vehicles.types[name].cost : 100000;
     	                if (ai.credits >= cost){
     	                    ai.credits -= cost;
-    	                    game.units.push(vehicles.add({name:name,team:eTeam,
+    	                    game.units.push(vehicles.add({name:name,team:eTeam,factionRow:prow,
     	                        x:vSpawn.x + vSpawn.gridWidth/2,
     	                        y:vSpawn.y + vSpawn.gridHeight + 1,
     	                        moveDirection:16,turretDirection:16,
@@ -2282,6 +3251,14 @@ $(function() {
     	    if (total >= 16) return;
     	    var infB = eTeam=='nod' ? 'hand-of-nod' : 'barracks';
     	    var defT = eTeam=='nod' ? 'gun-turret' : 'guard-tower';
+    // Engine v3: SCUD doctrine - alternate between GDI and Nod support structures
+    if (ai.scud){
+        var altInf = eTeam=='nod' ? 'barracks' : 'hand-of-nod';
+        var altDef = eTeam=='nod' ? 'guard-tower' : 'gun-turret';
+        if ((counts[infB]||0) > (counts[altInf]||0)){ infB = altInf; }
+        if ((counts[defT]||0) > (counts[altDef]||0)){ defT = altDef; }
+    }
+
     	    // priority order for the expansion
     	    var want = null;
     	    if (!counts['power-plant'] || counts['power-plant']*1 + (counts['advanced-power-plant']||0)*2 < Math.ceil(total/4)){ want='power-plant'; }
@@ -2349,76 +3326,308 @@ $(function() {
     	    if (!cands.length) return null;
     	    return cands[Math.floor(Math.random()*cands.length)];
     	},
-    	drawGroundFx:function(){
-    	    var gs = game.gridSize;
-    	    game.gfxT = (game.gfxT||0) + 1;
-    	    // shoreline shimmer
-    	    if (game.shoreCells){
-    	        for (var i=0;i<game.shoreCells.length;i++){
-    	            var sc = game.shoreCells[i];
-    	            var px = sc.x*gs + game.viewportAdjustX;
-    	            var py = sc.y*gs + game.viewportAdjustY;
-    	            if (px < -24 || py < 0 || px > canvas.width || py > game.viewportTop+(game.viewportHeight||480)) continue;
-    	            var a = 0.10 + 0.12*Math.sin(game.gfxT*0.07 + sc.h);
-    	            if (a <= 0.02) continue;
-    	            context.fillStyle = 'rgba(210,235,250,'+a+')';
-    	            context.fillRect(px + 3 + 3*Math.sin(game.gfxT*0.05 + sc.h*2), py + 8 + sc.h, 7, 1.5);
-    	        }
-    	    }
-    	    // decals: tank tracks and scorch marks
-    	    for (var i=game.decals.length-1;i>=0;i--){
-    	        var d = game.decals[i];
-    	        d.age++;
-    	        var life = d.t=='track' ? 480 : 900;
-    	        if (d.age > life){ game.decals.splice(i,1); continue; }
-    	        var fade = 1 - d.age/life;
-    	        var px = d.x*gs + game.viewportAdjustX;
-    	        var py = d.y*gs + game.viewportAdjustY;
-    	        if (d.t=='track'){
-    	            context.save();
-    	            context.translate(px, py);
-    	            context.rotate(d.a);
-    	            context.fillStyle = 'rgba(28,24,18,'+(0.30*fade)+')';
-    	            context.fillRect(-4, -2, 2, 4);
-    	            context.fillRect(2, -2, 2, 4);
-    	            context.restore();
-    	        } else {
-    	            context.beginPath();
-    	            context.fillStyle = 'rgba(18,15,12,'+(0.38*fade)+')';
-    	            context.arc(px, py, d.r, 0, 2*Math.PI);
-    	            context.fill();
-    	        }
-    	    }
-    	},
-    	drawAmbient:function(){
-    	    var details = game.currentLevel ? game.currentLevel.details : null;
-    	    if (!details || !details.ambient) return;
-    	    var vw = game.viewportWidth || canvas.width, vh = game.viewportHeight || 480;
-    	    if (details.ambient == 'dusk'){
-    	        context.fillStyle = 'rgba(255,130,50,0.10)';
-    	        context.fillRect(game.viewportLeft, game.viewportTop, vw, vh);
-    	    } else if (details.ambient == 'night'){
-    	        context.fillStyle = 'rgba(10,18,55,0.30)';
-    	        context.fillRect(game.viewportLeft, game.viewportTop, vw, vh);
-    	    } else if (details.ambient == 'rain'){
-    	        context.fillStyle = 'rgba(30,45,70,0.16)';
-    	        context.fillRect(game.viewportLeft, game.viewportTop, vw, vh);
-    	        game.rainT = (game.rainT||0) + 1;
-    	        context.strokeStyle = 'rgba(190,210,235,0.28)';
-    	        context.beginPath();
-    	        for (var i=0;i<46;i++){
-    	            var rx = ((i*137 + game.rainT*11) % vw) + game.viewportLeft;
-    	            var ry = ((i*89 + game.rainT*23) % vh) + game.viewportTop;
-    	            context.moveTo(rx, ry);
-    	            context.lineTo(rx-3, ry+9);
-    	        }
-    	        context.stroke();
-    	        if ((game.rainT % 311) < 3){
-    	            context.fillStyle = 'rgba(255,255,255,0.22)';
-    	            context.fillRect(game.viewportLeft, game.viewportTop, vw, vh);
-    	        }
-    	    }
-    	},
+    drawGroundFx:function(){
+        var gs = game.gridSize;
+        if (game.step) game.gfxT = (game.gfxT||0) + 1;
+        // shoreline shimmer
+        if (game.shoreCells){
+            for (var i=0;i<game.shoreCells.length;i++){
+                var sc = game.shoreCells[i];
+                var px = sc.x*gs + game.viewportAdjustX;
+                var py = sc.y*gs + game.viewportAdjustY;
+                if (px < -24 || py < 0 || px > LOGIC_W || py > game.viewportTop+(game.viewportHeight||480)) continue;
+                var a = 0.10 + 0.12*Math.sin(game.gfxT*0.07 + sc.h);
+                if (a <= 0.02) continue;
+                context.fillStyle = 'rgba(210,235,250,'+a+')';
+                context.fillRect(px + 3 + 3*Math.sin(game.gfxT*0.05 + sc.h*2), py + 8 + sc.h, 7, 1.5);
+            }
+        }
+        // decals: tank tracks, scorch marks, ship wakes and rain splashes
+        for (var i=game.decals.length-1;i>=0;i--){
+            var d = game.decals[i];
+            if (game.step){
+                d.age++;
+                var life = d.t=='track' ? 480 : d.t=='scorch' ? 900 : d.t=='wake' ? 55 : d.t=='splash' ? 16 : 900;
+                if (d.age > life){ game.decals.splice(i,1); continue; }
+            }
+            var life = d.t=='track' ? 480 : d.t=='scorch' ? 900 : d.t=='wake' ? 55 : d.t=='splash' ? 16 : 900;
+            var fade = 1 - d.age/life;
+            var px = d.x*gs + game.viewportAdjustX;
+            var py = d.y*gs + game.viewportAdjustY;
+            if (px < -40 || px > LOGIC_W+40 || py < -40 || py > LOGIC_H+40) continue;
+            if (d.t=='track'){
+                context.save();
+                context.translate(px, py);
+                context.rotate(d.a);
+                context.fillStyle = 'rgba(28,24,18,'+(0.30*fade)+')';
+                context.fillRect(-4, -2, 2, 4);
+                context.fillRect(2, -2, 2, 4);
+                context.restore();
+            } else if (d.t=='wake'){
+                var wr = 3 + d.age*0.30;
+                context.strokeStyle = 'rgba(220,235,245,'+(0.26*fade)+')';
+                context.lineWidth = 1.5;
+                context.beginPath();
+                if (context.ellipse){ context.ellipse(px, py, wr, wr*0.55, 0, 0, 2*Math.PI); }
+                else { context.arc(px, py, wr, 0, 2*Math.PI); }
+                context.stroke();
+                context.lineWidth = 1;
+            } else if (d.t=='splash'){
+                var sr = 1 + d.age*0.16;
+                context.strokeStyle = 'rgba(205,225,245,'+(0.34*fade)+')';
+                context.beginPath();
+                context.arc(px, py, sr, 0, 2*Math.PI);
+                context.stroke();
+            } else {
+                context.beginPath();
+                context.fillStyle = 'rgba(18,15,12,'+(0.38*fade)+')';
+                context.arc(px, py, d.r, 0, 2*Math.PI);
+                context.fill();
+            }
+        }
+    },
+    buildFxSprites:function(){
+        // soft radial drop shadow for units (ellipse via scaled circle)
+        (function(){
+            var s = document.createElement('canvas'); s.width = 64; s.height = 40;
+            var c = s.getContext('2d');
+            c.save(); c.translate(32,20); c.scale(1, 40/64);
+            var g = c.createRadialGradient(0,0,2, 0,0,30);
+            g.addColorStop(0,'rgba(0,0,0,0.30)');
+            g.addColorStop(0.7,'rgba(0,0,0,0.16)');
+            g.addColorStop(1,'rgba(0,0,0,0)');
+            c.fillStyle = g;
+            c.beginPath(); c.arc(0,0,30,0,2*Math.PI); c.fill();
+            c.restore();
+            game.shadowSprite = s;
+            game.shadowSpriteBase = s;   // Engine v3: settings may hide it (toggle)
+        })();
+        // warm glow for night light pools
+        (function(){
+            var s = document.createElement('canvas'); s.width = 96; s.height = 96;
+            var c = s.getContext('2d');
+            var g = c.createRadialGradient(48,48,2, 48,48,46);
+            g.addColorStop(0,'rgba(255,200,120,0.55)');
+            g.addColorStop(0.4,'rgba(255,170,80,0.22)');
+            g.addColorStop(1,'rgba(255,150,60,0)');
+            c.fillStyle = g; c.fillRect(0,0,96,96);
+            game.lightSprite = s;
+        })();
+        // full-screen vignette (drawn over the battlefield each frame)
+        (function(){
+            var s = document.createElement('canvas'); s.width = LOGIC_W; s.height = LOGIC_H;
+            var c = s.getContext('2d');
+            var cx = LOGIC_W/2, cy = LOGIC_H/2;
+            var g = c.createRadialGradient(cx,cy, Math.min(LOGIC_W,LOGIC_H)*0.42, cx,cy, Math.max(LOGIC_W,LOGIC_H)*0.72);
+            g.addColorStop(0,'rgba(0,0,0,0)');
+            g.addColorStop(1,'rgba(0,0,0,0.26)');
+            c.fillStyle = g; c.fillRect(0,0,LOGIC_W,LOGIC_H);
+            game.vignette = s;
+        })();
+        // two interleaved water tiles (48x24, wave = 3 full cycles per tile so it
+        // repeats seamlessly both ways) for a subtle rolling-surface animation
+        game.waterTiles = (function(){
+            function make(phase){
+                var s = document.createElement('canvas'); s.width = 48; s.height = 24;
+                var c = s.getContext('2d');
+                c.clearRect(0,0,48,24);
+                c.strokeStyle = 'rgba(200,230,255,0.10)';
+                c.lineWidth = 1;
+                var k = 2*Math.PI*3/48;
+                for (var r=0;r<2;r++){
+                    var yy = r*12 + 6;
+                    c.beginPath();
+                    for (var x=0;x<=48;x+=2){
+                        var yy2 = yy + Math.sin(x*k + phase + r*1.9)*1.5;
+                        if (x===0) c.moveTo(x,yy2); else c.lineTo(x,yy2);
+                    }
+                    c.stroke();
+                }
+                c.fillStyle = 'rgba(220,240,255,0.08)';
+                c.fillRect(7, 4, 3, 1); c.fillRect(29, 16, 3, 1); c.fillRect(41, 8, 2, 1);
+                return s;
+            }
+            return [make(0), make(2.1)];
+        })();
+    },
+    drawWater:function(){
+        // Engine v2: animated water surface over map water cells (2-frame scroll,
+        // two tile copies per cell so the 24px shift wraps seamlessly)
+        var cur = game.currentLevel;
+        if (!cur || !game.waterTiles || !cur.waterMask) return;
+        var gs = game.gridSize;
+        var vx0 = Math.max(0, Math.floor(game.viewportX/gs));
+        var vy0 = Math.max(0, Math.floor(game.viewportY/gs));
+        var vx1 = Math.min(30, Math.ceil((game.viewportX+(game.viewportWidth||LOGIC_W))/gs));
+        var vy1 = Math.min(30, Math.ceil((game.viewportY+(game.viewportHeight||480))/gs));
+        var t = Math.floor((game.gfxT||0)/4) % 2;
+        var tile = game.waterTiles[t];
+        var off = Math.floor((game.gfxT||0)/2) % 24;
+        for (var gy=vy0; gy<=vy1; gy++){
+            if (!cur.waterMask[gy]) continue;
+            for (var gx=vx0; gx<=vx1; gx++){
+                if (!cur.waterMask[gy][gx]) continue;
+                var px = gx*gs + game.viewportAdjustX;
+                var py = gy*gs + game.viewportAdjustY;
+                if (px > LOGIC_W || py > LOGIC_H || px+gs < 0 || py+gs < 0) continue;
+                context.drawImage(tile, px, py - off, gs, gs);
+                context.drawImage(tile, px, py - off + 24, gs, gs);
+            }
+        }
+    },
+    drawAmbient:function(){
+        // Engine v2: layered atmosphere (gradients instead of flat tints,
+        // night light pools, particle rain, drifting cloud shadows, vignette)
+        var details = game.currentLevel ? game.currentLevel.details : null;
+        var amb = details ? details.ambient : null;
+        var x = game.viewportLeft, y = game.viewportTop;
+        var vw = game.viewportWidth || LOGIC_W - x, vh = game.viewportHeight || 480;
+        if (amb == 'dusk'){
+            var gd = context.createLinearGradient(0, y, 0, y+vh);
+            gd.addColorStop(0, 'rgba(255,140,60,0.03)');
+            gd.addColorStop(0.55, 'rgba(255,120,45,0.10)');
+            gd.addColorStop(1, 'rgba(255,100,40,0.17)');
+            context.fillStyle = gd;
+            context.fillRect(x, y, vw, vh);
+        } else if (amb == 'night'){
+            var gn = context.createLinearGradient(0, y, 0, y+vh);
+            gn.addColorStop(0, 'rgba(8,12,42,0.40)');
+            gn.addColorStop(1, 'rgba(14,24,64,0.26)');
+            context.fillStyle = gn;
+            context.fillRect(x, y, vw, vh);
+            // warm light pools around friendly structures and units
+            if (game.lightSprite){
+                context.save();
+                context.globalCompositeOperation = 'lighter';
+                var team = game.currentLevel.team, n = 0;
+                var i, b, lx, ly, r;
+                for (i=0; i<game.buildings.length && n<fxCap(28); i++){
+                    b = game.buildings[i];
+                    if (b.status == 'build') continue;   // Engine v3 floodlights: enemy structures glow too
+                    lx = (b.x + (b.gridWidth||1)/2)*game.gridSize + game.viewportAdjustX;
+                    ly = (b.y + (b.gridHeight||1)/2)*game.gridSize + game.viewportAdjustY;
+                    if (lx < x-48 || lx > x+vw+48 || ly < y-48 || ly > y+vh+48) continue;
+                    r = 46 + (b.gridWidth||2)*11;
+                    context.globalAlpha = 0.15;
+                    context.drawImage(game.lightSprite, lx-r/2, ly-r/2, r, r);
+                    n++;
+                }
+                for (i=0; i<game.units.length && n<fxCap(36); i++){
+                    b = game.units[i];
+                    if (b.isShip) continue;   // Engine v3 floodlights: enemy units glow too
+                    lx = b.x*game.gridSize + game.viewportAdjustX;
+                    ly = b.y*game.gridSize + game.viewportAdjustY;
+                    if (lx < x-32 || lx > x+vw+32 || ly < y-32 || ly > y+vh+32) continue;
+                    context.globalAlpha = 0.10;
+                    context.drawImage(game.lightSprite, lx-15, ly-15, 30, 30);
+                    n++;
+                }
+                // Engine v3: tiberium fields pulse with green light
+                var tg = 0;
+                for (i=0; i<game.overlay.length && tg<fxCap(20); i++){
+                    b = game.overlay[i];
+                    if (b.name != 'tiberium' || b.stage < 5){ continue; }
+                    lx = (b.x + 0.5)*game.gridSize + game.viewportAdjustX;
+                    ly = (b.y + 0.5)*game.gridSize + game.viewportAdjustY;
+                    if (lx < x-32 || lx > x+vw+32 || ly < y-32 || ly > y+vh+32){ continue; }
+                    var tgr = context.createRadialGradient(lx, ly, 1, lx, ly, 22);
+                    tgr.addColorStop(0, 'rgba(90,255,150,'+(0.20 + 0.05*(b.stage/11))+')');
+                    tgr.addColorStop(1, 'rgba(40,180,90,0)');
+                    context.fillStyle = tgr;
+                    context.fillRect(lx-22, ly-22, 44, 44);
+                    tg++;
+                }
+                context.globalAlpha = 1;
+                context.restore();
+            }
+        } else if (amb == 'rain'){
+            var gr = context.createLinearGradient(0, y, 0, y+vh);
+            gr.addColorStop(0, 'rgba(24,36,58,0.10)');
+            gr.addColorStop(1, 'rgba(30,45,70,0.20)');
+            context.fillStyle = gr;
+            context.fillRect(x, y, vw, vh);
+            game.drawRain(x, y, vw, vh);
+        }
+        // drifting cloud shadows (all ambients)
+        game.drawCloudShadows(x, y, vw, vh);
+        // subtle vignette to focus the battlefield
+        if (game.vignette){
+            context.globalAlpha = 1;
+            context.drawImage(game.vignette, 0, 0);
+        }
+    },
+    drawRain:function(x, y, vw, vh){
+        // Engine v2: persistent drops with two depth layers + splash rings on water
+        if (!game.rainDrops){
+            game.rainDrops = [];
+            for (var k=0; k<fxCap(64); k++){
+                game.rainDrops.push({
+                    x: Math.random(), y: Math.random(),
+                    spd: 0.016 + Math.random()*0.02,
+                    len: 6 + Math.random()*7,
+                    a: 0.14 + Math.random()*0.18,
+                    far: Math.random() < 0.5
+                });
+            }
+        }
+        var drops = game.rainDrops;
+        if (game.step){
+            game.rainT = (game.rainT||0) + 1;
+            for (var i=0; i<drops.length; i++){
+                var d = drops[i];
+                d.y += d.spd * (d.far ? 0.55 : 1);
+                d.x += 0.0035 * (d.far ? 0.6 : 1);
+                if (d.y > 1.02){
+                    d.y = -0.03; d.x = Math.random();
+                    // splash where the drop lands, if over water
+                    var mg = game.currentLevel ? game.currentLevel.mapGrid : null;
+                    if (mg){
+                        var wx = Math.floor((game.viewportX + d.x*vw) / game.gridSize);
+                        var wy = Math.floor((game.viewportY + vh - 4) / game.gridSize);
+                        if (mg[wy] && mg[wy][wx] == 'water' && game.decals.length < fxCap(236)){
+                            game.decals.push({t:'splash', x: wx + (d.x*vw % game.gridSize)/game.gridSize - 0.5, y: wy, age:0});
+                        }
+                    }
+                }
+            }
+        }
+        context.beginPath();
+        for (var j=0; j<drops.length; j++){
+            var dd = drops[j];
+            var px = x + dd.x*vw, py = y + dd.y*vh;
+            var ll = dd.len * (dd.far ? 0.65 : 1);
+            context.moveTo(px, py);
+            context.lineTo(px - 1.6, py + ll);
+        }
+        context.strokeStyle = 'rgba(190,210,235,0.30)';
+        context.lineWidth = 1;
+        context.stroke();
+        // double-strike lightning (same period as the classic flash, softer peak)
+        var ph = (game.rainT||0) % 311;
+        if (ph == 0){
+            context.fillStyle = 'rgba(235,240,255,0.26)';
+            context.fillRect(x, y, vw, vh);
+        } else if (ph == 2){
+            context.fillStyle = 'rgba(235,240,255,0.11)';
+            context.fillRect(x, y, vw, vh);
+        }
+    },
+    drawCloudShadows:function(x, y, vw, vh){
+        var t = (game.gfxT||0) * 0.004;
+        context.save();
+        context.globalCompositeOperation = 'multiply';
+        for (var i=0; i<3; i++){
+            var cx = x + vw*(0.2+0.3*i) + Math.sin(t*0.7 + i*2.1)*vw*0.28;
+            var cy = y + vh*(0.3+0.2*i) + Math.cos(t*0.5 + i*1.7)*vh*0.24;
+            var r = 96 + 42*Math.sin(t*0.3 + i);
+            var g = context.createRadialGradient(cx, cy, 0, cx, cy, r);
+            g.addColorStop(0, 'rgba(28,30,42,0.10)');
+            g.addColorStop(1, 'rgba(28,30,42,0)');
+            context.fillStyle = g;
+            context.fillRect(x, y, vw, vh);
+        }
+        context.restore();
+    },
     	// ================= SUPERWEAPONS =================
     	superState:null,
     	aiSuperState:null,
@@ -2512,7 +3721,7 @@ $(function() {
     	    if (game.decals.length < 250){
     	        game.decals.push({t:'scorch', x:gx, y:gy, r:type=='nuke' ? 44 : 24, age:0});
     	    }
-    	    for (var db=0; db<10; db++){
+    	    for (var db=0; db<fxCap(10); db++){
     	        var dth = Math.random()*2*Math.PI, dv = 0.08+Math.random()*0.12;
     	        game.debris.push({x:gx, y:gy, vx:Math.cos(dth)*dv, vy:Math.sin(dth)*dv, age:0});
     	    }
@@ -2523,12 +3732,14 @@ $(function() {
     	drawSuperFx:function(){
     	    airsupport.update();
     	    // strategic weapon visuals + targeting reticle (drawn above the fog)
-    	    for (var j=game.superFx.length-1;j>=0;j--){
-    	        var fx = game.superFx[j];
-    	        fx.age++;
-    	        var life = fx.type=='nuke' ? 52 : 38;
-    	        if (fx.age > life){ game.superFx.splice(j,1); continue; }
-    	        var px = fx.x*game.gridSize + game.viewportAdjustX;
+    for (var j=game.superFx.length-1;j>=0;j--){
+        var fx = game.superFx[j];
+        var life = fx.type=='nuke' ? 52 : 38;
+        if (game.step){
+            fx.age++;
+            if (fx.age > life){ game.superFx.splice(j,1); continue; }
+        }
+        var px = fx.x*game.gridSize + game.viewportAdjustX;
     	        var py = fx.y*game.gridSize + game.viewportAdjustY;
     	        var t = fx.age/life;
     	        if (fx.type=='ion'){
@@ -2546,7 +3757,7 @@ $(function() {
     	        } else {
     	            if (fx.age < 7){
     	                context.fillStyle = 'rgba(255,255,255,'+(0.75*(1-fx.age/7))+')';
-    	                context.fillRect(0,game.viewportTop,canvas.width,game.viewportHeight||480);
+    	                context.fillRect(0,game.viewportTop,LOGIC_W,game.viewportHeight||480);
     	            }
     	            var r = 8 + t*70;
     	            context.beginPath();
@@ -2576,9 +3787,10 @@ $(function() {
     	            context.fillStyle = '#ccc';
     	            context.font = '9px Arial';
     	            context.fillText(Math.floor(frac*100)+'%', bx+2, by+bh-3);
-    	        } else {
-    	            var on = (game.blink++ % 30) < 18;
-    	            context.strokeStyle = on ? '#ffd24a' : '#7a6a30';
+        } else {
+            if (game.step) game.blink++;
+            var on = (game.blink % 30) < 18;
+            context.strokeStyle = on ? '#ffd24a' : '#7a6a30';
     	            context.lineWidth = 2;
     	            context.strokeRect(bx-1, by-1, bw+2, bh+2);
     	            context.lineWidth = 1;
@@ -3012,7 +4224,7 @@ $(function() {
 	        game.shipImage = this.preloadImage('units/air/gunboat.png');
 	        
 	        this.top = game.viewportTop-2;
-	        this.left = canvas.width - this.width;
+	        this.left = LOGIC_W - this.width;
 	        var buttonList = [];
 	        this.buttonLists = {
 	            gdi:[
@@ -3031,7 +4243,8 @@ $(function() {
 	            {name:'medium-tank',type:'vehicle',cost:800,dependency:['weapons-factory']},
 	            {name:'mammoth-tank',type:'vehicle',cost:1500,dependency:['weapons-factory','advanced-power-plant']},
 	            {name:'apc',type:'vehicle',cost:700,dependency:['weapons-factory','barracks']},
-	            {name:'harvester',type:'vehicle',cost:1400,dependency:['weapons-factory','refinery']}
+	            {name:'harvester',type:'vehicle',cost:1400,dependency:['weapons-factory','refinery']},
+	            {name:'vtol-gunship',type:'vehicle',cost:1200,dependency:['weapons-factory']}
 	            ],
 	            nod:[
 	            {name:'power-plant',type:'building',cost:300,dependency:['construction-yard']},
@@ -3048,6 +4261,7 @@ $(function() {
 	            {name:'flame-tank',type:'vehicle',cost:800,dependency:['weapons-factory']},
 	            {name:'apc',type:'vehicle',cost:700,dependency:['weapons-factory','hand-of-nod']},
 	            {name:'harvester',type:'vehicle',cost:1400,dependency:['weapons-factory','refinery']},
+	            {name:'vtol-gunship',type:'vehicle',cost:1200,dependency:['weapons-factory']},
 	            {name:'obelisk',type:'building',cost:1500,dependency:['construction-yard','advanced-power-plant']}
 	            ]
 	        };
@@ -3057,7 +4271,7 @@ $(function() {
 	            for (var i=0; i<this.buttonLists[f].length; i++){
 	                var nm = this.buttonLists[f][i].name;
 	                if (!this.iconImages[nm]){
-	                    this.iconImages[nm] = this.preloadImage('sidebar/icons/'+nm+'-icon.png');
+	                    this.iconImages[nm] = (nm=='vtol-gunship') ? makeVtolIcon() : this.preloadImage('sidebar/icons/'+nm+'-icon.png');
 	                }
 	            }
 	        }
@@ -3067,7 +4281,7 @@ $(function() {
 	           var button = buttonList[i];
 	           this.allButtons.push({
 	                name:button.name, 
-	                image:this.preloadImage('sidebar/icons/'+button.name+'-icon.png'),
+	                image:(button.name=='vtol-gunship') ? this.iconImages['vtol-gunship'] : this.preloadImage('sidebar/icons/'+button.name+'-icon.png'),
 	                type:button.type,
 	                status:'',
 	                cost:button.cost,
@@ -3105,7 +4319,18 @@ $(function() {
 	        if (!game.debugMode){
 	            context.drawImage(fog.fogCanvas, 0, 0, fog.canvasWidth, fog.canvasHeight, r.x, r.y, r.s, r.s);
 	        }
-	        // viewport frame
+	        // Engine v3: rain static - radar noise + rolling interference band in storms
+        if (game.currentLevel.ambient == 'rain'){
+            context.fillStyle = 'rgba(190,220,255,0.12)';
+            for (var k=0; k<26; k++){
+                var nx = r.x + Math.floor(((game.gfxT||0)*7 + k*131) % 144);
+                var ny = r.y + Math.floor(((game.gfxT||0)*11 + k*97) % 144);
+                context.fillRect(nx, ny, 2, 1);
+            }
+            context.fillStyle = 'rgba(0,0,0,0.14)';
+            context.fillRect(r.x, r.y + Math.floor(((game.gfxT||0)*3) % 144), r.s, 2);
+        }
+        // viewport frame
 	        context.strokeStyle = 'rgba(255,255,255,0.85)';
 	        context.strokeRect(
 	            r.x + game.viewportX/mw*r.s,
@@ -3329,7 +4554,7 @@ $(function() {
 	            this.drawMinimap();
 	        }
 	        
-	        context.clearRect(0,game.viewportTop+game.viewportHeight,canvas.width,30);
+	        context.clearRect(0,game.viewportTop+game.viewportHeight,LOGIC_W,30);
 	    }
 	    
 	}
@@ -3497,25 +4722,40 @@ $(function() {
 	    draw:function(){
 	        
             var teamYOffset = 0;  
-            if (this.team == 'nod'){ // faction colors are absolute (Nod = row 2)
+            if (this.team == 'nod' || this.factionRow == 'nod'){ // faction colors are absolute (Nod = row 2)
                teamYOffset = this.pixelHeight;
             }
             
             //First draw the bottom grass
-	        context.drawImage(this.bibImage,this.x*game.gridSize +game.viewportAdjustX,(this.y+this.gridHeight-1)*game.gridSize+game.viewportAdjustY);
-	        
+        context.drawImage(this.bibImage,this.x*game.gridSize +game.viewportAdjustX,(this.y+this.gridHeight-1)*game.gridSize+game.viewportAdjustY);
+        // Engine v2: soft ambient-occlusion contact shadow at the structure base
+        if (game.shadowSprite){
+            var bw2 = this.gridShape[0].length*game.gridSize;
+            context.drawImage(game.shadowSprite,
+                this.x*game.gridSize + game.viewportAdjustX - 2,
+                (this.y+this.gridHeight)*game.gridSize + game.viewportAdjustY - 7,
+                bw2 + 4, 9);
+        }
+
 	        
 
 	        
-	        var life = this.getLife();
-	        // battle damage: smoke plumes, and fire when critical
-	        if (this.life != 'healthy' && game.smoke && game.smoke.length < 140 && Math.random() < (this.life=='ultra-damaged' ? 0.16 : 0.05)){
+        var life = this.getLife();
+        // battle damage: smoke plumes, and fire when critical (emitted once per tick)
+        if (game.step && this.life != 'healthy' && game.smoke && game.smoke.length < fxCap(140) && Math.random() < (this.life=='ultra-damaged' ? 0.16 : 0.05)){
 	            game.smoke.push({
 	                x: this.x + 0.4 + Math.random()*(this.gridWidth-0.6),
 	                y: this.y + 0.3 + Math.random()*(this.gridHeight-0.6),
 	                age: 0, drift: (Math.random()-0.5)*0.02,
 	                fire: this.life=='ultra-damaged' && Math.random()<0.5
 	            });
+	        }
+	        // Engine v3: one-time scorch decal when a structure burns down
+	        if (game.step && this.life == 'ultra-damaged' && !this.scorched){
+	            this.scorched = true;
+	            if (game.decals && game.decals.length < 240){
+	                game.decals.push({t:'scorch', x:this.x + (this.gridWidth||2)/2, y:this.y + (this.gridHeight||2) - 0.4, age:0, r:10 + (this.gridWidth||2)*5});
+	            }
 	        }
 	        if (this.status=="build" || this.status=="sell"){
 	            imageCategory = 'build';
@@ -3551,10 +4791,10 @@ $(function() {
 	        }
 	        
 	        
-	        this.animationIndex++;
-	        if (this.animationIndex/this.animationSpeed >= imageList.count){
-	            this.animationIndex = 0;
-	            if (this.name == 'refinery'&& (this.status == "build"||this.status == 'unload')){
+        if (game.step) this.animationIndex++;
+        if (this.animationIndex/this.animationSpeed >= imageList.count){
+            this.animationIndex = 0;
+            if (this.name == 'refinery'&& (this.status == "build"||this.status == 'unload')){
 	                if (this.status== 'build'){
 	                    game.units.push(vehicles.add({name:'harvester',team:this.team,x:this.x+0.5,
         	                y:this.y + 2,moveDirection:14,orders:{type:'harvest',from:this}}));
@@ -3658,6 +4898,13 @@ $(function() {
 	};
 	
 	function loadSpriteSheet(forObject,details,from){ 
+	    if (details.procedural){   // Engine v3: fully procedural unit (VTOL, mine) - no sprite sheet file
+	        forObject.spriteCanvas = document.createElement('canvas');
+	        forObject.spriteCanvas.width = 1; forObject.spriteCanvas.height = 1;
+	        forObject.spriteArray = {};
+	        forObject.spriteCount = 0;
+	        return;
+	    }
 	    forObject.spriteCanvas = document.createElement('canvas');
 	    forObject.spriteImage = this.preloadImage
 	        (from+'/'+details.name+'-sprite-sheet-teams.png',
@@ -3956,6 +5203,179 @@ $(function() {
         	    collisionRadius:4,
         	    softCollisionRadius:7
 	        },
+        'vtol-gunship':{
+            name:'vtol-gunship',
+            label:'VTOL Gunship',
+            type:'vehicle',
+            procedural:true,
+            isAircraft:true,
+            turnSpeed:8,
+            speed:22,
+            flySpeed:0.22,
+            cost:1200,
+            sight:5,
+            hitPoints:420,
+            reloadTime:400,
+            damage:10,
+            fireSound:'machine_gun',
+            pixelWidth:24,
+            pixelHeight:24,
+            pixelOffsetX:-12,
+            pixelOffsetY:-12,
+            pixelLeft:0,
+            pixelTop:0,
+            collisionRadius:6,
+            softCollisionRadius:10,
+            imagesToLoad:[],
+            move:function(){},
+            flyTo:function(dx,dy){
+                var d = Math.sqrt(dx*dx+dy*dy) || 1;
+                var s = this.flySpeed || 0.22;
+                this.x += dx/d*s;
+                this.y += dy/d*s;
+                var heading = Math.atan2(dx,-dy);
+                this.moveDirection = Math.round(heading/(2*Math.PI)*32)%32;
+                if (this.moveDirection < 0){ this.moveDirection += 32; }
+            },
+            processOrders:function(){
+                if (!game.step){ return; }
+                this.vtT = (this.vtT||0) + 1;
+                var o = this.orders;
+                if (!o){ o = this.orders = {type:'guard'}; }
+                var dx, dy, dist;
+                if (o.type == 'move'){
+                    dx = o.to.x - this.x; dy = o.to.y - this.y;
+                    dist = Math.sqrt(dx*dx+dy*dy);
+                    if (dist < 0.9){ this.orders = {type:'guard'}; }
+                    else { this.flyTo(dx, dy); }
+                } else if (o.type == 'attack'){
+                    var t = o.target;
+                    if (!t || t.status == 'destroy'){ this.orders = {type:'guard'}; return; }
+                    var cx = t.x + (t.gridWidth ? t.gridWidth/2 : 0.5);
+                    var cy = t.y + (t.gridHeight ? t.gridHeight : 0.5);
+                    dx = cx - this.x; dy = cy - this.y;
+                    dist = Math.sqrt(dx*dx+dy*dy);
+                    if (dist > 3.2){
+                        this.flyTo(dx, dy);
+                    } else {
+                        var hx = -dy, hy = dx, hl = Math.sqrt(hx*hx+hy*hy) || 1;
+                        this.flyTo(hx/hl + dx*0.3, hy/hl + dy*0.3);   // strafe orbit
+                        if (this.vtT % 7 == 0 && !this.bulletFiring){
+                            var ang = (this.moveDirection||0)/32*2*Math.PI;
+                            sounds.play(this.fireSound||'machine_gun');
+                            game.explosions.push({x:this.x, y:this.y-0.2, age:0, flash:true});
+                            game.fireBullet({x:this.x, y:this.y, angle:ang, range:3.5, source:this, damage:this.damage});
+                        }
+                    }
+                } else {  // guard / idle
+                    if (this.vtT % 8 == 0){
+                        var fe = findEnemiesInRange(this, 1);
+                        if (fe.length){ this.orders = {type:'attack', target:fe[0]}; }
+                    }
+                }
+                if (this.x < 0.5){ this.x = 0.5; } if (this.x > 30.5){ this.x = 30.5; }
+                if (this.y < 0.5){ this.y = 0.5; } if (this.y > 26.5){ this.y = 26.5; }
+            },
+            draw:function(){
+                var x = Math.round(this.x*game.gridSize + this.pixelOffsetX + game.viewportAdjustX);
+                var y = Math.round(this.y*game.gridSize + this.pixelOffsetY + game.viewportAdjustY);
+                if (game.shadowSprite){
+                    var sw2 = this.pixelWidth*1.1, sh2 = sw2*(40/64);
+                    context.drawImage(game.shadowSprite, x+this.pixelWidth/2 - sw2/2 + 1, y+this.pixelHeight/2 - sh2/2 + 3, sw2, sh2);
+                }
+                var bob = Math.sin(((game.gfxT||0)*0.35) + this.x) * 1.5;
+                var img = game.airImages[(this.factionRow=='nod' || this.team=='nod') ? 'apache' : 'orca'];
+                context.save();
+                context.translate(x + this.pixelWidth/2, y + this.pixelHeight/2 - 6 + bob);
+                context.rotate(((this.moveDirection||0)/32)*2*Math.PI);
+                context.drawImage(img, (((this.vtT||0)%16) < 8 ? 0 : 1)*24, 0, 24, 24, -12, -12, 24, 24);
+                context.restore();
+                if (this.hitPoints && this.health < this.hitPoints){
+                    var w = this.pixelWidth, frac = Math.max(0, this.health/this.hitPoints);
+                    context.fillStyle = 'rgba(0,0,0,0.55)';
+                    context.fillRect(x, y-6, w, 3);
+                    context.fillStyle = frac > 0.6 ? '#5ae05a' : (frac > 0.3 ? '#ffd24a' : '#ff5030');
+                    context.fillRect(x, y-6, w*frac, 3);
+                }
+                this.drawSelection();
+            }
+        },
+        'mine':{
+            name:'mine',
+            label:'Naval Mine',
+            type:'vehicle',
+            procedural:true,
+            isShip:true,
+            isMine:true,
+            speed:0,
+            sight:6,
+            hitPoints:150,
+            pixelWidth:12,
+            pixelHeight:12,
+            pixelOffsetX:-6,
+            pixelOffsetY:-6,
+            pixelLeft:0,
+            pixelTop:0,
+            collisionRadius:2,
+            softCollisionRadius:3,
+            imagesToLoad:[],
+            move:function(){},
+            processOrders:function(){
+                if (!game.step){ return; }
+                this.mineT = (this.mineT||0) + 1;
+                var foes = findEnemiesInRange(this, 0);
+                for (var i=0;i<foes.length;i++){
+                    var f = foes[i];
+                    if (!f || f.status == 'destroy' || !f.isShip){ continue; }
+                    var mdx = f.x - this.x, mdy = f.y - this.y;
+                    if (mdx*mdx + mdy*mdy < 3.24){   // ~1.8 grid contact
+                        this.status = 'destroy';
+                        game.explosions.push({x:this.x, y:this.y, age:0, big:true});
+                        game.shakeT = 8; game.shakeAmp = 3;
+                        (function(self){
+                            var blast = function(obj){
+                                if (!obj || obj.team == self.team || obj.status == 'destroy'){ return; }
+                                var bdx = obj.x - self.x, bdy = obj.y - self.y;
+                                var b2 = bdx*bdx + bdy*bdy;
+                                if (b2 <= 4){
+                                    obj.hitFlash = 3;
+                                    obj.health -= 260*(1 - b2/8);
+                                    if (obj.health <= 0){
+                                        obj.status = 'destroy';
+                                        game.explosions.push({x:obj.x, y:obj.y, age:0, big:true});
+                                    }
+                                }
+                            };
+                            for (var i=0;i<game.units.length;i++){ blast(game.units[i]); }
+                            for (var i=0;i<game.turrets.length;i++){ blast(game.turrets[i]); }
+                            for (var i=0;i<game.buildings.length;i++){ blast(game.buildings[i]); }
+                        })(this);
+                        sounds.play('explosion_huge');
+                        return;
+                    }
+                }
+            },
+            draw:function(){
+                var x = Math.round(this.x*game.gridSize + this.pixelOffsetX + game.viewportAdjustX);
+                var y = Math.round(this.y*game.gridSize + this.pixelOffsetY + game.viewportAdjustY);
+                if (game.shadowSprite){
+                    context.drawImage(game.shadowSprite, x+2, y+3, 8, 5);
+                }
+                context.fillStyle = '#26282c';
+                context.beginPath();
+                context.arc(x+6, y+6, 5, 0, 2*Math.PI);
+                context.fill();
+                context.fillStyle = 'rgba(255,255,255,0.25)';
+                context.beginPath();
+                context.arc(x+4.5, y+4.5, 1.5, 0, 2*Math.PI);
+                context.fill();
+                if ((game.gfxT||0) % 40 < 12){
+                    context.fillStyle = this.team == 'nod' ? '#ff4030' : '#ffd24a';
+                    context.fillRect(x+5, y-2, 2, 2);
+                }
+                this.drawSelection();
+            }
+        },
 	        'apc':{
 	            name:'apc',
 	            label:'APC',
@@ -4098,35 +5518,39 @@ $(function() {
 	        var x = Math.round(this.x*game.gridSize+this.pixelOffsetX+game.viewportAdjustX);
         	var y = Math.round(this.y*game.gridSize+this.pixelOffsetY+game.viewportAdjustY); 
         	var teamYOffset = 0;  
-            if (this.team == 'nod'){ // faction colors are absolute (Nod = row 2)
+            if (this.team == 'nod' || this.factionRow == 'nod'){ // faction colors are absolute (Nod = row 2)
                teamYOffset = this.pixelHeight;
             }
 
             
 
-	        // track decals behind moving armor
-	        if (this.type=='vehicle' && !this.isShip){
-	            if (this.lastDX === undefined){ this.lastDX = this.x; this.lastDY = this.y; }
-	            var mdx = this.x - this.lastDX, mdy = this.y - this.lastDY;
-	            if (mdx*mdx + mdy*mdy > 0.0008){
-	                this.trackT = (this.trackT||0) + 1;
-	                if (this.trackT % 5 == 0 && game.decals.length < 240){
-	                    game.decals.push({t:'track', x:this.x, y:this.y, a:Math.atan2(mdx,-mdy), age:0});
-	                }
-	            }
-	            this.lastDX = this.x; this.lastDY = this.y;
-	        }
-	        // soft drop shadow for depth
-	        if (!this.isShip){
-	            context.fillStyle = 'rgba(0,0,0,0.18)';
-	            context.beginPath();
-	            if (context.ellipse){
-	                context.ellipse(x+imageWidth/2+1, y+imageHeight/2+3, imageWidth/2.6, imageHeight/4.5, 0, 0, 2*Math.PI);
-	            } else {
-	                context.arc(x+imageWidth/2+1, y+imageHeight/2+3, imageWidth/3, 0, 2*Math.PI);
-	            }
-	            context.fill();
-	        }
+        // track decals behind moving armor (updated once per logic tick)
+        if (game.step && this.type=='vehicle' && !this.isShip){
+            if (this.lastDX === undefined){ this.lastDX = this.x; this.lastDY = this.y; }
+            var mdx = this.x - this.lastDX, mdy = this.y - this.lastDY;
+            if (mdx*mdx + mdy*mdy > 0.0008){
+                this.trackT = (this.trackT||0) + 1;
+                if (this.trackT % 5 == 0 && game.decals.length < 240){
+                    game.decals.push({t:'track', x:this.x, y:this.y, a:Math.atan2(mdx,-mdy), age:0});
+                }
+            }
+            this.lastDX = this.x; this.lastDY = this.y;
+        }
+        // soft drop shadow for depth (Engine v2: precomputed radial-gradient sprite)
+        if (!this.isShip){
+            if (game.shadowSprite){
+                var sw2 = imageWidth*1.25, sh2 = sw2*(40/64);
+                context.drawImage(game.shadowSprite,
+                    x+imageWidth/2 - sw2/2 + 1,
+                    y+imageHeight/2 - sh2/2 + 3,
+                    sw2, sh2);
+            } else {
+                context.fillStyle = 'rgba(0,0,0,0.18)';
+                context.beginPath();
+                context.arc(x+imageWidth/2+1, y+imageHeight/2+3, imageWidth/3, 0, 2*Math.PI);
+                context.fill();
+            }
+        }
 	        if (this.status == "") {
 	            var imageList = this.spriteArray["move"];	            
 	            var imageIndex = Math.floor(this.moveDirection);
@@ -4140,11 +5564,11 @@ $(function() {
     	            var imageIndex = Math.floor(this.animationIndex/this.animationSpeed);
     	            context.drawImage(this.spriteCanvas,(imageList.offset+imageIndex)*imageWidth,teamYOffset,imageWidth,imageHeight,x,y,imageWidth,imageHeight); 
 	            }
-	            this.animationIndex++;
-	            if (this.animationIndex/this.animationSpeed >= imageList.count){
-    	            //alert(this.animationIndex + ' / '+ this.animationSpeed)
-    	            this.animationIndex = 0;
-    	            if(this.status.indexOf('harvest')>-1){
+            if (game.step) this.animationIndex++;
+            if (this.animationIndex/this.animationSpeed >= imageList.count){
+            //alert(this.animationIndex + ' / '+ this.animationSpeed)
+            this.animationIndex = 0;
+            if(this.status.indexOf('harvest')>-1){
     	                if (!this.tiberium){
     	                    this.tiberium = 0;
     	                }
@@ -4952,7 +6376,7 @@ $(function() {
  	    draw:function(){
 	        var life = this.getLife();
             var teamYOffset = 0;  
-            if (this.team == 'nod'){ // faction colors are absolute (Nod = row 2)
+            if (this.team == 'nod' || this.factionRow == 'nod'){ // faction colors are absolute (Nod = row 2)
                teamYOffset = this.pixelHeight;
                //alert(teamYOffset)
             }
@@ -4991,11 +6415,11 @@ $(function() {
     	            }
     	            context.drawImage(this.spriteCanvas,(imageList.offset+imageIndex)*imageWidth,teamYOffset,imageWidth,imageHeight,x,y,imageWidth,imageHeight);
 	            }
-	            this.animationIndex++;
-	            if (this.animationIndex/this.animationSpeed >= imageList.count){
-    	            //alert(this.animationIndex + ' / '+ this.animationSpeed)
-    	            this.animationIndex = 0;
-    	            this.status = "";  
+            if (game.step) this.animationIndex++;
+            if (this.animationIndex/this.animationSpeed >= imageList.count){
+            //alert(this.animationIndex + ' / '+ this.animationSpeed)
+            this.animationIndex = 0;
+            this.status = "";  
 	                if (this.status == 'sell'){
     	                this.status = 'destroy';    
     	            }
@@ -5244,9 +6668,14 @@ $(function() {
 	        var imageList = this.spriteArray[this.type];	            
 	        var imageIndex = this.stage;
 	        context.drawImage(this.spriteCanvas,(imageList.offset+imageIndex)*imageWidth,0,imageWidth,imageHeight,x,y,imageWidth,imageHeight);
-	        if (this.name == 'tiberium' && Math.random() < 0.03){
-	            context.fillStyle = 'rgba(190,255,170,0.85)';
-	            context.fillRect(x + 4 + Math.random()*(imageWidth-8), y + 4 + Math.random()*(imageHeight-8), 2, 2);
+	        if (this.name == 'tiberium'){
+	            // Engine v3: sparkle driven by a gfxT hash (no Math.random per frame -
+	            // per-frame rng calls would desynchronize seeded replays)
+	            var tsh = (((game.gfxT||0)*2654435761 ^ (this.x+3)*40503 ^ (this.y+7)*2246822519) >>> 0);
+	            if (tsh % 100 < 3){
+	                context.fillStyle = 'rgba(190,255,170,0.85)';
+	                context.fillRect(x + 4 + (tsh % (imageWidth-8)), y + 4 + ((tsh >> 7) % (imageHeight-8)), 2, 2);
+	            }
 	        }
 	        return;
 	    },
@@ -5309,13 +6738,18 @@ $(function() {
 	        var wp = this.waypoints[this.wpIndex];
 	        var dx = wp.x - this.x, dy = wp.y - this.y;
 	        var d = Math.pow(dx*dx+dy*dy, 0.5);
-	        if (d < 0.4){
-	            this.wpIndex = (this.wpIndex+1) % this.waypoints.length;
-	        } else {
-	            this.x += this.speed * dx/d;
-	            this.y += this.speed * dy/d;
-	            this.heading = Math.atan2(dx, -dy);
-	        }
+        if (d < 0.4){
+            this.wpIndex = (this.wpIndex+1) % this.waypoints.length;
+        } else {
+            this.x += this.speed * dx/d;
+            this.y += this.speed * dy/d;
+            this.heading = Math.atan2(dx, -dy);
+            // Engine v2: trailing wake rings in the water
+            this.wakeT = (this.wakeT||0) + 1;
+            if (this.wakeT % 6 == 0 && game.decals.length < fxCap(236)){
+                game.decals.push({t:'wake', x:this.x - 3*this.speed*dx/d, y:this.y - 3*this.speed*dy/d, age:0});
+            }
+        }
 	        // gunnery
 	        this.scanTimer++;
 	        if (this.scanTimer >= 8){
@@ -5386,29 +6820,35 @@ $(function() {
 	        for (var i=game.turrets.length-1;i>=0;i--){ var t=game.turrets[i]; hit(t,t.x+0.5,t.y+0.5); }
 	        for (var i=game.buildings.length-1;i>=0;i--){ var b=game.buildings[i]; hit(b,b.x+b.gridWidth/2,b.y+b.gridHeight/2); }
 	    },
-	    update:function(){
-	        for (var i=game.aircraft.length-1;i>=0;i--){
-	            var a = game.aircraft[i];
-	            a.x += a.dx; a.y += a.dy; a.frame++;
-	            // signed progress along flight axis relative to target
-	            var along = (a.x-a.tx)*a.dx + (a.y-a.ty)*a.dy;
-	            if (along > -3.5 && along < 2.0 && (a.frame%2)==0){
-	                // strafing burst ahead of the aircraft
-	                var jx = a.x + a.dx*3 + (Math.random()-0.5)*1.4;
-	                var jy = a.y + a.dy*3 + (Math.random()-0.5)*1.4;
-	                airsupport.damageAt(jx, jy, 0.8, 9, a.team);
-	                game.explosions.push({x:jx,y:jy,age:0,big:false});
-	                if (a.frame%8==0){ sounds.play('machine_gun'); }
-	            }
-	            if (along > 14){ game.aircraft.splice(i,1); continue; }
-	            // draw above the fog: shadow + rotated sprite
-	            var px = a.x*game.gridSize + game.viewportAdjustX;
-	            var py = a.y*game.gridSize + game.viewportAdjustY;
-	            context.fillStyle = 'rgba(0,0,0,0.25)';
-	            context.beginPath();
-	            context.ellipse ? context.ellipse(px+7, py+9, 8, 4, 0, 0, 2*Math.PI) : context.arc(px+7,py+9,6,0,2*Math.PI);
-	            context.fill();
-	            var img = game.airImages ? game.airImages[a.kind] : null;
+    update:function(){
+        for (var i=game.aircraft.length-1;i>=0;i--){
+            var a = game.aircraft[i];
+            if (game.step){
+                a.x += a.dx; a.y += a.dy; a.frame++;
+                // signed progress along flight axis relative to target
+                var along = (a.x-a.tx)*a.dx + (a.y-a.ty)*a.dy;
+                if (along > -3.5 && along < 2.0 && (a.frame%2)==0){
+                    // strafing burst ahead of the aircraft
+                    var jx = a.x + a.dx*3 + (Math.random()-0.5)*1.4;
+                    var jy = a.y + a.dy*3 + (Math.random()-0.5)*1.4;
+                    airsupport.damageAt(jx, jy, 0.8, 9, a.team);
+                    game.explosions.push({x:jx,y:jy,age:0,big:false});
+                    if (a.frame%8==0){ sounds.play('machine_gun'); }
+                }
+                if (along > 14){ game.aircraft.splice(i,1); continue; }
+            }
+            // draw above the fog: soft shadow + rotated sprite (every frame)
+            var px = a.x*game.gridSize + game.viewportAdjustX;
+            var py = a.y*game.gridSize + game.viewportAdjustY;
+            if (game.shadowSprite){
+                context.drawImage(game.shadowSprite, px+7-11, py+9-5, 22, 11);
+            } else {
+                context.fillStyle = 'rgba(0,0,0,0.25)';
+                context.beginPath();
+                context.arc(px+7,py+9,6,0,2*Math.PI);
+                context.fill();
+            }
+            var img = game.airImages ? game.airImages[a.kind] : null;
 	            if (img && img.width){
 	                context.save();
 	                context.translate(px, py);
@@ -5483,7 +6923,7 @@ $(function() {
 	    buildings:['construction-yard','power-plant','refinery','weapons-factory',
 	               'advanced-power-plant','tiberium-silo','hand-of-nod','barracks'],
 	    vehicles:['mcv','harvester','light-tank','jeep','medium-tank','mammoth-tank',
-	              'apc','buggy','flame-tank'],
+	              'apc','buggy','flame-tank','vtol-gunship','mine'],
 	    turrets:['gun-turret','guard-tower','obelisk']
 	};
 	var GDI_BUILD_1 = ['power-plant','advanced-power-plant','refinery','tiberium-silo',
@@ -5517,10 +6957,11 @@ $(function() {
 	     starts:[{x:13,y:24,vx:16,vy:264},{x:25,y:3,vx:104,vy:0}],
 	     tib:[[12,17,15,19],[27,14,29,16]], lane:[[1.5,3],[1.5,26]]}
 	];
-	function makeSkirmish(mapIndex, faction){
+	function makeSkirmish(mapIndex, faction, scud, seed){
+	    var localRng = localRngFrom(seed || 1);   // Engine v3: deterministic layout
 	    var m = SKIRMISH_MAPS[mapIndex];
 	    var eTeam = faction=='gdi' ? 'nod' : 'gdi';
-	    var flip = Math.random() < 0.5 ? 1 : 0;
+	    var flip = localRng() < 0.5 ? 1 : 0;
 	    var ps = m.starts[flip], es = m.starts[1-flip];
 	    var terr = tRects(m.o);
 	    var blockedCell = function(x,y){
@@ -5551,7 +6992,7 @@ $(function() {
 	            {name:'power-plant', team:eTeam, x:pw.x, y:pw.y}
 	        ],
 	        turrets:[], units:[], infantry:[],
-	        ships: m.lane ? [{team:(Math.random()<0.5?faction:eTeam),
+	        ships: m.lane ? [{team:(localRng()<0.5?faction:eTeam),
 	            x:m.lane[0][0], y:m.lane[0][1],
 	            waypoints:[{x:m.lane[0][0],y:m.lane[0][1]},{x:m.lane[1][0],y:m.lane[1][1]}]}] : []
 	    };
@@ -5563,13 +7004,34 @@ $(function() {
 	    var g2 = findSpot(ps.x, ps.y, 1, 1, gcands.slice().reverse());
 	    setup.units.push({name:guard, x:g1.x, y:g1.y, orders:{type:'guard'}});
 	    setup.units.push({name:guard, x:g2.x, y:g2.y, orders:{type:'guard'}});
+	    // Engine v3: SCUD enemies field a mixed GDI/Nod doctrine (per-unit sprite row)
+	    var scudPick = function(glist, nlist){
+	        if (localRng() < 0.5){ return {name:glist[Math.floor(localRng()*glist.length)], row:'gdi'}; }
+	        return {name:nlist[Math.floor(localRng()*nlist.length)], row:'nod'};
+	    };
 	    var eGuard = eTeam=='gdi' ? 'medium-tank' : 'light-tank';
+	    var eGuardRow = null;
+	    if (scud){
+	        var egp = scudPick(['jeep','medium-tank','mammoth-tank'], ['buggy','light-tank','flame-tank']);
+	        eGuard = egp.name; eGuardRow = egp.row;
+	    }
 	    var e1 = findSpot(es.x+1, es.y+1, 1, 1, gcands);
 	    var e2 = findSpot(es.x+1, es.y+1, 1, 1, gcands.slice().reverse());
-	    setup.units.push({name:eGuard, team:eTeam, x:e1.x, y:e1.y, orders:{type:'guard'}});
-	    setup.units.push({name:eGuard, team:eTeam, x:e2.x, y:e2.y, orders:{type:'guard'}});
+	    setup.units.push({name:eGuard, team:eTeam, factionRow:eGuardRow, x:e1.x, y:e1.y, orders:{type:'guard'}});
+	    setup.units.push({name:eGuard, team:eTeam, factionRow:eGuardRow, x:e2.x, y:e2.y, orders:{type:'guard'}});
 	    var e3 = findSpot(es.x+1, es.y+2, 1, 1, [[4,1],[-2,3],[3,-1],[1,4]]);
-	    setup.infantry.push({name:'minigunner', team:eTeam, x:e3.x, y:e3.y, orders:{type:'guard'}});
+	    setup.infantry.push({name:'minigunner', team:eTeam, factionRow: scud ? (localRng()<0.5?'gdi':'nod') : null, x:e3.x, y:e3.y, orders:{type:'guard'}});
+// Engine v3: enemy minefield along the water lane
+	    if (m.lane){
+	        var ln = m.lane;
+	        if (ln[0][0] == ln[1][0]){
+	            var mx = Math.round(ln[0][0]);
+	            setup.mines = [{name:'mine',team:eTeam, x:mx, y:8}, {name:'mine',team:eTeam, x:mx, y:14}, {name:'mine',team:eTeam, x:mx, y:20}];
+	        } else {
+	            var my = Math.round(ln[0][1]);
+	            setup.mines = [{name:'mine',team:eTeam, x:8, y:my}, {name:'mine',team:eTeam, x:14, y:my}, {name:'mine',team:eTeam, x:20, y:my}];
+	        }
+	    }
 	    return {
 	        mapUrl:m.mapUrl,
 	        title:'SKIRMISH - '+m.label,
@@ -5600,8 +7062,9 @@ $(function() {
 	        aiSuper:{type: eTeam=='gdi' ? 'ion' : 'nuke', first:300, interval:220},
 	        ai:{credits:4200, income:13, waveDelay:80, waveInterval:70, maxForce:12,
 	            builder:true,
-	            infantry: eTeam=='gdi' ? ['minigunner','grenadier','rocket-soldier'] : ['minigunner','rocket-soldier'],
-	            vehicles: eTeam=='gdi' ? ['jeep','light-tank','medium-tank','mammoth-tank'] : ['buggy','light-tank','flame-tank']},
+	            infantry: scud ? [{name:'minigunner',row:'gdi'},{name:'minigunner',row:'nod'},{name:'rocket-soldier',row:'gdi'},{name:'grenadier',row:'gdi'}] : (eTeam=='gdi' ? ['minigunner','grenadier','rocket-soldier'] : ['minigunner','rocket-soldier']),
+	            vehicles: scud ? [{name:'jeep',row:'gdi'},{name:'light-tank',row:'nod'},{name:'medium-tank',row:'gdi'},{name:'buggy',row:'nod'},{name:'flame-tank',row:'nod'},{name:'mammoth-tank',row:'gdi'}] : (eTeam=='gdi' ? ['jeep','light-tank','medium-tank','mammoth-tank'] : ['buggy','light-tank','flame-tank']),
+	    scud: !!scud},
 	        setup:setup,
 	        skirmish:true
 	    };
@@ -5610,7 +7073,8 @@ $(function() {
 	// ================= OPERATION GENERATOR (missions 8-20) =================
 	// Builds a full mission from a compact spec: terrain-aware base layout,
 	// tiered garrison, patrols, navy, weather and support powers.
-	function generateOp(spec){
+	function generateOp(spec, seed){
+	    var localRng = localRngFrom(seed || specSeed(spec.id));   // Engine v3: deterministic layout
 	    var m = SKIRMISH_MAPS[spec.map];
 	    var faction = spec.faction;
 	    var eTeam = faction=='gdi' ? 'nod' : 'gdi';
@@ -5637,8 +7101,8 @@ $(function() {
 	    };
 	    var drop = function(cx,cy,w,h,ring){
 	        for (var a=0;a<70;a++){
-	            var r = a<8 ? 2+a*0.5 : 2+Math.random()*ring;
-	            var th = Math.random()*2*Math.PI;
+	            var r = a<8 ? 2+a*0.5 : 2+localRng()*ring;
+	            var th = localRng()*2*Math.PI;
 	            var x = Math.round(cx + r*Math.cos(th)), y = Math.round(cy + r*Math.sin(th));
 	            if (free(x,y,w,h)){ placed.push({x:x,y:y,w:w,h:h}); return {x:x,y:y}; }
 	        }
@@ -5682,12 +7146,12 @@ $(function() {
 	    var iPool = eTeam=='nod' ? ['minigunner','rocket-soldier'] : ['minigunner','grenadier','rocket-soldier'];
 	    for (var i=0;i<1+tier;i++){
 	        var gp = cell(es.x+1, es.y+1, 8);
-	        setup.units.push({name:vPool[Math.floor(Math.random()*vPool.length)], team:eTeam,
+	        setup.units.push({name:vPool[Math.floor(localRng()*vPool.length)], team:eTeam,
 	            x:gp.x, y:gp.y, orders:{type:'guard'}});
 	    }
 	    for (var i=0;i<1+tier;i++){
 	        var ip = cell(es.x+1, es.y+1, 8);
-	        setup.infantry.push({name:iPool[Math.floor(Math.random()*iPool.length)], team:eTeam,
+	        setup.infantry.push({name:iPool[Math.floor(localRng()*iPool.length)], team:eTeam,
 	            x:ip.x, y:ip.y, orders:{type:'guard'}});
 	    }
 	    // patrols along the approach
@@ -5696,7 +7160,7 @@ $(function() {
 	        var fa = 0.30 + 0.20*i, fb = Math.min(0.85, fa+0.25);
 	        var pa = cell(es.x + (ps.x-es.x)*fa, es.y + (ps.y-es.y)*fa, 5);
 	        var pb = cell(es.x + (ps.x-es.x)*fb, es.y + (ps.y-es.y)*fb, 5);
-	        setup.units.push({name:vPool[Math.floor(Math.random()*vPool.length)], team:eTeam,
+	        setup.units.push({name:vPool[Math.floor(localRng()*vPool.length)], team:eTeam,
 	            x:pa.x, y:pa.y, orders:{type:'patrol',from:{x:pa.x,y:pa.y},to:{x:pb.x,y:pb.y}}});
 	    }
 	    // navy
@@ -5709,6 +7173,17 @@ $(function() {
 	            setup.ships.push({x:m.lane[0][0], y:m.lane[0][1],
 	                waypoints:[{x:m.lane[0][0],y:m.lane[0][1]},{x:m.lane[1][0],y:m.lane[1][1]}]});
 	        }
+	    // Engine v3: enemy minefield along the water lane (navy operations)
+	    if (m.lane){
+	        var ln = m.lane;
+	        if (ln[0][0] == ln[1][0]){
+	            var mx = Math.round(ln[0][0]);
+	            setup.mines = [{name:'mine',team:eTeam, x:mx, y:8}, {name:'mine',team:eTeam, x:mx, y:14}, {name:'mine',team:eTeam, x:mx, y:20}];
+	        } else {
+	            var my = Math.round(ln[0][1]);
+	            setup.mines = [{name:'mine',team:eTeam, x:8, y:my}, {name:'mine',team:eTeam, x:14, y:my}, {name:'mine',team:eTeam, x:20, y:my}];
+	        }
+	    }
 	    }
 	    // player expedition force
 	    var pcands = [[-2,2],[2,2],[-2,-2],[2,-2],[3,0],[-3,0],[0,3],[0,-3],[4,1],[-4,1]];
@@ -7041,7 +8516,7 @@ $(function() {
 	(function(){
 	    for (var i=0;i<OPS.length;i++){
 	        var sp = OPS[i];
-	        levels.levelDetails[sp.id] = generateOp(sp);
+	        levels.levelDetails[sp.id] = generateOp(sp, specSeed(sp.id));
 	        game.campaigns[sp.faction].ids.push(sp.id);
 	    }
 	    var extraG = [[300,330],[210,260],[470,330],[350,240],[160,210],[250,120],[380,60],[480,60],[560,140],[300,160],[120,260],[200,380],[400,300]];
@@ -7400,12 +8875,14 @@ $(function() {
             var fogCanvas = this.fogCanvas;
             var fogContext = this.fogContext;
             var currentMap = game.currentLevel.mapImage;
-    	    fogContext.save();
+            // Engine v2: reveal arcs update once per logic tick; the blit is every frame
+            if (game.step){
+    	fogContext.save();
             
-    	    fogContext.scale(this.canvasWidth/currentMap.width,this.canvasHeight/currentMap.height);
+            fogContext.scale(this.canvasWidth/currentMap.width,this.canvasHeight/currentMap.height);
     	
-    	    fogContext.fillStyle = 'rgba(200,200,200,1)';
-    	    
+            fogContext.fillStyle = 'rgba(200,200,200,1)';
+            
     	    for (var i = game.units.length - 1; i >= 0; i--){
     	        var unit = game.units[i];
     	        if (unit.team == game.currentLevel.team || unit.bulletFiring){
@@ -7448,11 +8925,12 @@ $(function() {
     	        }   
     	    };
     	    
-    	    fogContext.restore();
-    	    context.drawImage(this.fogCanvas,0+game.viewportX*this.canvasWidth/currentMap.width,0+game.viewportY*this.canvasHeight/currentMap.height,
-    	        game.viewportWidth*this.canvasWidth/currentMap.width,game.viewportHeight*this.canvasHeight/currentMap.height,
-    	        game.viewportLeft,game.viewportTop,game.viewportWidth,game.viewportHeight)
-    	}
+    fogContext.restore();
+    }
+    context.drawImage(this.fogCanvas,0+game.viewportX*this.canvasWidth/currentMap.width,0+game.viewportY*this.canvasHeight/currentMap.height,
+        game.viewportWidth*this.canvasWidth/currentMap.width,game.viewportHeight*this.canvasHeight/currentMap.height,
+        game.viewportLeft,game.viewportTop,game.viewportWidth,game.viewportHeight)
+    }
             
     }
         
@@ -7725,6 +9203,9 @@ $(function() {
     };
     
     
+	// debug probe: exposes internals for test harnesses (harmless in normal play)
+	window.__probe = { g: game, s: sidebar, v: vehicles, m: mouse, sh: ships, seed: function(s){ rngState = s >>> 0; } };
+
 	// begin the game
     game.start();
     $('#debugger').toggle();
